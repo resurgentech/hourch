@@ -3,6 +3,8 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -438,15 +440,19 @@ func TestTokensTakenLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash := func(s string) string { return strings.ToUpper(sha([]byte(s))) } // case must not matter
+	keyHash := func(s string) string {
+		h := sha512.Sum512([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+	upper := func(s string) string { return strings.ToUpper(keyHash(s)) } // case must not matter
 	for _, e := range []keylist.Entry{
-		{Name: "alice"}, {Name: "w1"}, {Name: "x", SHA256: sha([]byte("s-token"))}, {Name: "x", SHA256: hash("w-token")},
+		{Name: "alice"}, {Name: "w1"}, {Name: "x", SHA512: keyHash("s-token")}, {Name: "x", SHA512: upper("w-token")},
 	} {
 		if !tk.TakenLocally(e) {
 			t.Errorf("%+v not taken", e)
 		}
 	}
-	if tk.TakenLocally(keylist.Entry{Name: "bob", SHA256: sha([]byte("other"))}) {
+	if tk.TakenLocally(keylist.Entry{Name: "bob", SHA512: keyHash("other")}) {
 		t.Error("an unrelated entry is taken")
 	}
 }

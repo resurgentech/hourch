@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
@@ -43,9 +44,10 @@ type TokensFile struct {
 // Tokens resolves a presented bearer token to its name and kind. Every
 // lookup compares against every token in constant time.
 type Tokens struct {
-	names  []string
-	kinds  []string
-	hashes [][32]byte
+	names   []string
+	kinds   []string
+	hashes  [][32]byte          // SHA-256, for bearer lookup
+	keyList [][sha512.Size]byte // SHA-512 of the same tokens, for the key list
 }
 
 // NewTokens validates the file: at least one token, no empty values, no
@@ -73,6 +75,7 @@ func NewTokens(f TokensFile) (*Tokens, error) {
 			}
 			seen[h] = name
 			t.names, t.kinds, t.hashes = append(t.names, name), append(t.kinds, kind), append(t.hashes, h)
+			t.keyList = append(t.keyList, sha512.Sum512([]byte(tok)))
 		}
 		return nil
 	}
@@ -124,13 +127,13 @@ func (t *Tokens) Lookup(presented string) (name, kind string, ok bool) {
 
 // TakenLocally reports whether a key-list entry clashes with a token loaded
 // from tokens_file: the same name as any submitter or worker, or the same
-// SHA-256 as any token. Local tokens win. The tokens are fixed after
-// construction, so the answer never changes for a given entry (keylist
-// requires that of its Accept function).
+// SHA-512 as any token. Bearer lookup stays SHA-256. Local tokens win. The
+// tokens are fixed after construction, so the answer never changes for a
+// given entry (keylist requires that of its Accept function).
 func (t *Tokens) TakenLocally(e keylist.Entry) bool {
-	want := strings.ToLower(e.SHA256)
+	want := strings.ToLower(e.SHA512)
 	for i := range t.names {
-		if e.Name == t.names[i] || want == hex.EncodeToString(t.hashes[i][:]) {
+		if e.Name == t.names[i] || want == hex.EncodeToString(t.keyList[i][:]) {
 			return true
 		}
 	}

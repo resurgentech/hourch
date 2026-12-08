@@ -122,8 +122,8 @@ github.com/resurgentech/hourch/protocol v0.1.0 h1:ekyNDb1v4po0z1NcqIg75y70K6aCF7
 github.com/resurgentech/hourch/protocol v0.1.0/go.mod h1:PFHW544Hs/7z0BtnomhibZmraHMBZC/+AbWr26FTqVI=
 github.com/resurgentech/hourch/worker v0.1.0 h1:97ekBbhqRhF7wu/QeoPic9mQyr07uz51PBmXrRLMc+U=
 github.com/resurgentech/hourch/worker v0.1.0/go.mod h1:87XcuD4o4H+nayve6MX1oSpk+VLnquILBIeq6J8Wvog=
-github.com/resurgentech/keyclient v0.1.1 h1:XRVMIk3oa07h2TpIxA7U6A0DXnsLzERKlQWCV3c9ccU=
-github.com/resurgentech/keyclient v0.1.1/go.mod h1:MmiBU/ndYy3F+/ERuMHZh3ND1wQrsQK2FOhoW3UUYR0=
+github.com/resurgentech/keyclient v0.2.0 h1:Kt6MSp/6mTSJ0iSBS0/utekwoOr9Bc+3hjG4fWnGzMw=
+github.com/resurgentech/keyclient v0.2.0/go.mod h1:MmiBU/ndYy3F+/ERuMHZh3ND1wQrsQK2FOhoW3UUYR0=
 github.com/resurgentech/powerwarden/powerwarden/api v0.1.0 h1:7v/m2Gpwu0W6w1yGzlgaDKThy54py1PPSdmsWxDOnoQ=
 github.com/resurgentech/powerwarden/powerwarden/api v0.1.0/go.mod h1:gIfYLr7v6/67uBxnUbX2kw0R7HQdKwatCbdF7AY+Z/I=
 github.com/rogpeppe/go-internal v1.12.0 h1:exVL4IDcn6na9z1rAb56Vxr+CgyK3nn3O+epU5NdKM8=
