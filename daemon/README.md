@@ -347,8 +347,16 @@ curl -s localhost:8093/v1/healthz
 `just test` (race detector), `just vet`, `just build`, `just image [tag]`,
 `just push [tag]` (builds the image first; fails when `IMAGE_REGISTRY` is
 empty), `just logs [host]` (follows the compose logs in `$LOGS_DIR/hourchd` on
-`host` or `LOGS_HOST` over ssh; no defaults: it fails when either is unset). `just test` includes the end-to-end test
-(`internal/e2e`, about 10s).
+`host` or `LOGS_HOST` over ssh; no defaults: it fails when either is unset). `just test` includes the end-to-end tests
+(`internal/e2e`).
+
+`just hello` runs the hello world test against a deployed hourchd, as a check
+after a deploy. It needs a connected worker with the tag `tiny` and a submitter
+key, found as for any workflow program. It runs a job on the tiny worker and
+reads back its log and artifact. Then it requests a token, starts a throwaway
+worker on this machine, replaces the token while that worker runs a job, and
+removes the worker. `just test` runs the same test against an in-process
+hourchd and also restarts that one during the job.
 
 `just image` tags `$IMAGE_REGISTRY/hourchd:<tag>`, or a local-only
 `hourchd:<tag>` when `IMAGE_REGISTRY` is empty. When `IMAGE_CA_CERT` names

@@ -269,3 +269,12 @@ are appended, never edited in; a hook refuses rewrites.
 - Update the workers before hourchd, or with it: the new token page says a replaced token needs no restart.
 - Gate: the `.orch.json` gate green.
 - Commits: "daemon: require api v0.4.0, flow v0.4.0 and worker v0.2.0".
+
+## 2026-12-16 — XO A hello world end-to-end test, also for a deployed hourchd
+
+- `TestHelloWorld` (`daemon/internal/e2e`): a job on a tiny worker, then a throwaway `hourch-worker` that joins with a
+  requested token, has it replaced during a job, rides out an hourchd restart, and is removed. Part of the gate.
+- `just hello` in `daemon` runs the same against a deployed hourchd, without the restart.
+- Checked by breaking the code: with the token re-read or `StreamLog`'s 5xx retry turned off, the test fails.
+- Gate: the `.orch.json` gate green.
+- Commits: "e2e: a hello world test, also for a deployed hourchd".

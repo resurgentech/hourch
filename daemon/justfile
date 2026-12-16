@@ -22,6 +22,11 @@ default:
 test *args:
   go test -race -count=1 {{args}} ./...
 
+# The URL and key are found as for a workflow program (flow README); HOURCHD_URL and HOURCHD_TOKEN_FILE override.
+# Hello world on a deployed hourchd with a "tiny" worker (two short runs, one throwaway worker)
+hello:
+  HOURCH_HELLO_LIVE=1 go test -count=1 -v -run '^TestHelloWorldLive$' ./internal/e2e
+
 # Vet every package
 vet:
   go vet ./...
