@@ -129,8 +129,8 @@ test compares it with a golden file (see `flow_test.go`), and
 | `(*Run).Submit(ctx, *hourchdapi.Client) (Submitted, error)` | `Submitted{ID, Number, Context, Run}`; prints as the id |
 | `(*Run).Check(ctx, *hourchdapi.Client) error` | Server-side dry run: `POST /v1/runs?validate_only=true` (graph, secrets named, a worker for every job: 422 `unsatisfiable`); no context upload, no `context_ref`, secret values replaced by a placeholder; nothing stored |
 | `WriteContext(w, dir, excludes...)`, `WriteContextOpts`, `UploadContext(ctx, c, dir, excludes...)` | The context tarball on its own |
-| `Wait(ctx, c, runID, OnJob(...), PollInterval(...), WithoutSSE())` | SSE `/v1/events` with resume, polling fallback |
-| `StreamLog(ctx, c, jobID, attempt, w)` | Live log to `w`, resumes after drops, returns the `end` event |
+| `Wait(ctx, c, runID, OnJob(...), PollInterval(...), WithoutSSE())` | SSE `/v1/events` with resume, polling fallback. After the first read of the run, network errors and 5xx answers (an hourchd restart) are ridden out by polling; 4xx answers are returned at once |
+| `StreamLog(ctx, c, jobID, attempt, w)` | Live log to `w`, resumes after drops, returns the `end` event. Network errors and 5xx answers (an hourchd restart) are retried for a minute, resuming where it stopped; 4xx answers are returned at once |
 | `NewClient(url, token, opts...)`, `NewClientFromEnv(opts...)` | Submitter/operator client |
 | `NewJobClient`, `NewJobClientFromEnv`, `JobEnvFromEnv` | Inside a job |
 | `(*JobClient).NextCounter`, `PutBuild`, `RecordBuild`; `BuildFlavour`, `BuildCounterName` | Counters and builds with the job token |

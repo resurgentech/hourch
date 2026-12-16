@@ -232,3 +232,19 @@ are appended, never edited in; a hook refuses rewrites.
 - A client now can't be built from a token file while hourchd is down or answers 5xx.
 - Tests: one added for the second check, red then green. Gate: the `.orch.json` gate green.
 - Commits: "flow: a refused personal key is replaced".
+
+## 2026-12-16 — FR1 Waiting on a run and following a log survive a 5xx answer
+
+- `Wait`: once its first read of the run has succeeded, a 5xx or a network error on a later read moves it to polling
+  instead of ending it.
+- `StreamLog`: a 5xx is retried like a network error, resuming where it stopped. Both give up after a minute without a
+  connection (before: about 2 s for a network error, at once for a 5xx); the error wraps the last cause.
+- A 4xx answer and the end of the caller's context still end both at once.
+- Gate: the `.orch.json` gate green; `TestEndToEnd` passed 20 times in a row.
+- Commits: "FR: flow rides out an hourchd restart".
+- Report: docs/reports/2026-12-16-FR1-flow-rides-out-5xx.md
+
+## 2026-12-16 — Correction to 2026-12-16 FR1
+
+- "Both give up after a minute" means both kinds of failure in `StreamLog`. `Wait` goes on polling until the caller's
+  context ends.

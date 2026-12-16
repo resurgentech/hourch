@@ -46,6 +46,8 @@ type fakeHourchd struct {
 	validateOnly  []string         // validate_only query of each POST /v1/runs
 	counters      map[string]int64
 	builds        map[string]json.RawMessage
+	// getRunFail is called on each GET /v1/runs/{id} after getRunHook; true = it answered.
+	getRunFail func(w http.ResponseWriter, r *http.Request, n int) bool
 }
 
 type ctxReq struct {
@@ -239,10 +241,13 @@ func (f *fakeHourchd) getRun(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.getRunCount++
 	n := f.getRunCount
-	hook := f.getRunHook
+	hook, fail := f.getRunHook, f.getRunFail
 	f.mu.Unlock()
 	if hook != nil {
 		hook(id, n)
+	}
+	if fail != nil && fail(w, r, n) {
+		return
 	}
 	f.mu.Lock()
 	run, ok := f.runs[id]

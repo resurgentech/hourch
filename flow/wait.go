@@ -50,14 +50,18 @@ func WithoutSSE() WaitOption { return func(c *waitConfig) { c.noSSE = true } }
 // Wait blocks until run id is terminal and returns it. It follows
 // GET /v1/events (SSE, resuming with Last-Event-ID after a drop) and falls
 // back to polling GET /v1/runs/{id} with backoff when the stream cannot be
-// opened. A terminal run is returned with a nil error whatever its status;
-// errors are transport, auth, not-found or context errors.
+// opened. A terminal run is returned with a nil error whatever its status.
+//
+// The first read of the run returns any error it meets. After that Wait rides
+// out an hourchd restart: a network error or a 5xx answer to a later read
+// moves it to polling, which goes on until hourchd answers again. An answer
+// below 500 (auth, not found) and the end of ctx are returned at once.
 func Wait(ctx context.Context, c *hourchdapi.Client, id string, opts ...WaitOption) (*hourchdapi.Run, error) {
 	cfg := waitConfig{pollInitial: time.Second, pollMax: 15 * time.Second}
 	for _, o := range opts {
 		o(&cfg)
 	}
-	w := &waiter{c: c, cr: withResponses(c), id: id, cfg: cfg, seen: map[string]hourchdapi.JobStatus{}}
+	w := &waiter{c: c, id: id, cfg: cfg, seen: map[string]hourchdapi.JobStatus{}}
 
 	run, err := w.getRun(ctx)
 	if err != nil {
@@ -76,23 +80,48 @@ func Wait(ctx context.Context, c *hourchdapi.Client, id string, opts ...WaitOpti
 	return w.poll(ctx)
 }
 
+// lastingError is the error to end on after a failed request: ctx's own error
+// once ctx has ended, else err when hourchd answered below 500. It is nil for
+// what a restart looks like (a network error or a 5xx), which is worth
+// another try.
+func lastingError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status < 500 {
+		return err
+	}
+	return nil
+}
+
 type waiter struct {
 	c    *hourchdapi.Client
-	cr   *hourchdapi.ClientWithResponses
 	id   string
 	cfg  waitConfig
 	seen map[string]hourchdapi.JobStatus
 }
 
 func (w *waiter) getRun(ctx context.Context) (*hourchdapi.Run, error) {
-	resp, err := w.cr.GetRunWithResponse(ctx, w.id)
+	resp, err := w.c.GetRun(ctx, w.id)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode() != http.StatusOK || resp.JSON200 == nil {
-		return nil, newAPIError("getRun", resp.StatusCode(), resp.Body)
+	// The status decides before the body is parsed: a 4xx whose body does not
+	// parse is still a 4xx.
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		return nil, newAPIError("getRun", resp.StatusCode, body)
 	}
-	return resp.JSON200, nil
+	run, err := hourchdapi.ParseGetRunResponse(resp)
+	if err != nil {
+		return nil, err
+	}
+	if run.JSON200 == nil {
+		return nil, newAPIError("getRun", run.StatusCode(), run.Body)
+	}
+	return run.JSON200, nil
 }
 
 // noteJobs reports jobs whose status changed since the last call.
@@ -108,7 +137,8 @@ func (w *waiter) noteJobs(run *hourchdapi.Run) {
 }
 
 // followEvents follows the SSE feed. done is true with the final run when the
-// run finished; done false and err nil means fall back to polling.
+// run finished; done false and err nil means fall back to polling, also after
+// a read of the run that failed as it does during a restart.
 func (w *waiter) followEvents(ctx context.Context) (*hourchdapi.Run, bool, error) {
 	var last *int64
 	empty := 0 // consecutive streams that ended without an event
@@ -132,7 +162,7 @@ func (w *waiter) followEvents(ctx context.Context) (*hourchdapi.Run, bool, error
 		run, err := w.getRun(ctx)
 		if err != nil {
 			resp.Body.Close()
-			return nil, true, err
+			return nil, false, lastingError(ctx, err)
 		}
 		if Terminal(run.Status) {
 			resp.Body.Close()
@@ -143,11 +173,14 @@ func (w *waiter) followEvents(ctx context.Context) (*hourchdapi.Run, bool, error
 		finished, got, err := w.readEvents(ctx, resp.Body, &last)
 		resp.Body.Close()
 		if err != nil {
-			return nil, true, err
+			return nil, false, lastingError(ctx, err)
 		}
 		if finished {
 			run, err := w.getRun(ctx)
-			return run, true, err
+			if err != nil {
+				return nil, false, lastingError(ctx, err)
+			}
+			return run, true, nil
 		}
 		if ctx.Err() != nil {
 			return nil, true, ctx.Err()
@@ -171,7 +204,7 @@ func (w *waiter) followEvents(ctx context.Context) (*hourchdapi.Run, bool, error
 
 // readEvents consumes one stream. finished is true when this run reached a
 // terminal status (or a resync shows it has); got is true if any event
-// arrived.
+// arrived. err is a failed read of the run on resync.
 func (w *waiter) readEvents(ctx context.Context, body io.Reader, last **int64) (finished, got bool, err error) {
 	sr := newSSEReader(body)
 	for {
@@ -231,14 +264,10 @@ func (w *waiter) poll(ctx context.Context) (*hourchdapi.Run, error) {
 		}
 		run, err := w.getRun(ctx)
 		if err != nil {
-			var ae *APIError
-			if errors.As(err, &ae) && ae.Status < 500 {
+			if err := lastingError(ctx, err); err != nil {
 				return nil, err
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			// Transient (network, 5xx): keep polling.
+			// hourchd is away: keep polling.
 		} else {
 			if Terminal(run.Status) {
 				return run, nil
@@ -260,44 +289,66 @@ func isEventStream(resp *http.Response) bool {
 	return err == nil && mt == "text/event-stream"
 }
 
+const (
+	// logRetryDelay is the wait before StreamLog connects again.
+	logRetryDelay = 500 * time.Millisecond
+	// logRetryWindow is how long StreamLog goes on without a connection,
+	// counted from the first failure: an hourchd restart, with room to spare.
+	logRetryWindow = time.Minute
+	// logMaxEmpty is how many streams in a row may end without any text.
+	logMaxEmpty = 5
+)
+
 // StreamLog copies one attempt's log of job id to w as it is written,
 // following GET /v1/jobs/{id}/log/stream and resuming with Last-Event-ID
 // after a drop. attempt 0 means the latest. It returns the `end` event when
 // the attempt finishes.
+//
+// It rides out an hourchd restart: a network error or a 5xx answer, the first
+// one included, is tried again for a minute before StreamLog gives up with an
+// error that wraps the last failure. An answer below 500 (auth, not found)
+// and the end of ctx are returned at once.
 func StreamLog(ctx context.Context, c *hourchdapi.Client, id string, attempt int, w io.Writer) (*hourchdapi.LogEndEvent, error) {
 	params := &hourchdapi.StreamJobLogParams{}
 	if attempt > 0 {
 		params.Attempt = &attempt
 	}
-	failures := 0
-	backoff := 500 * time.Millisecond
+	var downSince time.Time // first failure since a stream last opened
+	empty := 0              // consecutive streams that ended without any text
 	for {
 		resp, err := c.StreamJobLog(ctx, id, params)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			failures++
-		} else if !isEventStream(resp) {
+		if err == nil && !isEventStream(resp) {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			return nil, newAPIError("streamJobLog", resp.StatusCode, body)
+			err = newAPIError("streamJobLog", resp.StatusCode, body)
+		}
+		if err != nil {
+			if err := lastingError(ctx, err); err != nil {
+				return nil, err
+			}
+			if downSince.IsZero() {
+				downSince = time.Now()
+			}
+			if down := time.Since(downSince); down >= logRetryWindow {
+				return nil, fmt.Errorf("stream log of job %s: no connection for %s: %w", id, down.Round(time.Second), err)
+			}
 		} else {
+			downSince = time.Time{}
 			end, progressed, err := readLog(resp.Body, w, params)
 			resp.Body.Close()
 			if err != nil || end != nil {
 				return end, err
 			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if progressed {
-				failures = 0
-			} else {
-				failures++
+				empty = 0
+			} else if empty++; empty >= logMaxEmpty {
+				return nil, fmt.Errorf("stream log of job %s: stream keeps dropping", id)
 			}
 		}
-		if failures >= 5 {
-			return nil, fmt.Errorf("stream log of job %s: stream keeps dropping", id)
-		}
-		t := time.NewTimer(backoff)
+		t := time.NewTimer(logRetryDelay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
