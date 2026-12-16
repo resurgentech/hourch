@@ -121,11 +121,19 @@ func NewClient(baseURL, token string, opts ...hourchdapi.ClientOption) (*hourchd
 //
 // Denied, expired and other final outcomes are returned as errors that wrap
 // keyclient's. NewClientFromEnv never exits the process and never opens the
-// approval address. When this call received the key, it sends one
-// GET /v1/stats before returning the client, and once more 5 s later if that
-// is refused with 401 (hourchd has not yet pulled the new key); this takes at
-// most 20 s, its outcome is ignored, and the caller's own calls are never
-// retried. With a token already present nothing extra is sent.
+// approval address. When this call received the key, or replaced one the
+// service rejected, it sends one GET /v1/stats before returning the client,
+// and once more 5 s later if that is refused with 401 (hourchd has not yet
+// pulled the new key); this takes at most 20 s, its outcome is ignored, and
+// the caller's own calls are never retried.
+//
+// A token in HOURCHD_TOKEN is used as given and is not checked. A token read
+// from the token file is checked with GET /v1/stats first, and once more 5 s
+// later if that is refused with 401. A second 401 moves that file to the same
+// path plus ".refused" and asks for a new key, the same way a missing file
+// does. A check the service accepts uses the key and files
+// nothing. Any other result of that check leaves the file where it is and
+// returns the error.
 func NewClientFromEnv(opts ...hourchdapi.ClientOption) (*hourchdapi.Client, error) {
 	url, err := urlFromEnvOrFile()
 	if err != nil {
@@ -147,16 +155,18 @@ func NewClientFromEnv(opts ...hourchdapi.ClientOption) (*hourchdapi.Client, erro
 		case token == "":
 			noToken = fmt.Errorf("hourchd token file %s is empty", file)
 		}
-		if noToken != nil {
-			if file == "" || (err != nil && !errors.Is(err, os.ErrNotExist)) {
-				return nil, noToken
-			}
-			res, err := requestKey(url, file)
-			if err != nil {
-				return nil, keyRequestError(err, file, noToken)
-			}
-			token, fresh = res.Token, res.Name != ""
+		// A file that cannot be read (other than missing) is not a request.
+		// A missing file, an empty file, and a file that holds a token all go
+		// through requestKey: the last of those is checked, and replaced only
+		// when the service rejects it.
+		if file == "" || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+			return nil, noToken
 		}
+		res, rerr := requestKey(url, file)
+		if rerr != nil {
+			return nil, keyRequestError(rerr, file, noToken)
+		}
+		token, fresh = res.Token, res.Name != "" || res.Replaced
 	}
 	return newClientFor(url, token, fresh, opts...)
 }
@@ -178,7 +188,8 @@ var (
 	stderrIsTerminal            = func() bool { return request.IsTerminal(os.Stderr) }
 	keyRequestContext           = context.Background
 	// freshKeyRetryDelay is the wait before the one retry of a fresh key's
-	// preflight: the contract's default refresh_on_miss.
+	// preflight, and of a refused file token's check: the contract's default
+	// refresh_on_miss.
 	freshKeyRetryDelay = 5 * time.Second
 	// preflightTimeout bounds the whole preflight, its wait included.
 	preflightTimeout = 20 * time.Second
@@ -186,6 +197,8 @@ var (
 
 // requestKey runs request.Ensure for the token file: waiting for the decision
 // when standard error is a terminal, else returning *ErrPending at once.
+// A token already in the file is checked with Accept. A 401 is replaced;
+// HOURCHD_TOKEN never reaches this function.
 func requestKey(serviceURL, tokenPath string) (request.Result, error) {
 	o := request.Options{
 		ServiceURL: serviceURL,
@@ -195,11 +208,43 @@ func requestKey(serviceURL, tokenPath string) (request.Result, error) {
 		NameHint:   nameHint(),
 		Tool:       keyRequestTool + "/" + moduleVersion(),
 		Wait:       stderrIsTerminal(),
+		Accept:     acceptFileToken(serviceURL, tokenPath),
 	}
 	if o.Wait {
 		o.Notify = func(n request.Notice) { fmt.Fprintln(keyRequestStderr, n.String()) }
 	}
 	return request.Ensure(keyRequestContext(), o)
+}
+
+// acceptFileToken is Ensure's Accept: GET {service}/v1/stats with the file's
+// bearer. hourchd can refuse a good key it has not pulled yet, so a 401 is
+// checked once more after freshKeyRetryDelay. A second 401 is ErrRejected, and
+// the refused line is printed before the file moves. Any other failure leaves
+// the file in place.
+func acceptFileToken(serviceURL, tokenPath string) func(context.Context, string) error {
+	probeURL := strings.TrimRight(serviceURL, "/") + "/v1/stats"
+	return func(ctx context.Context, token string) error {
+		hc := &http.Client{Timeout: 10 * time.Second}
+		err := request.ProbeBearer(ctx, hc, probeURL, token)
+		if errors.Is(err, request.ErrRejected) {
+			t := time.NewTimer(freshKeyRetryDelay)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+			}
+			err = request.ProbeBearer(ctx, hc, probeURL, token)
+		}
+		if errors.Is(err, request.ErrRejected) {
+			fmt.Fprintf(keyRequestStderr, "the key at %s was refused; asking for a new one\n", tokenPath)
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("could not check the key at %s: %w", tokenPath, err)
+		}
+		return nil
+	}
 }
 
 // nameHint is $USER@<short host>, or the short host alone when $USER is empty
@@ -258,7 +303,12 @@ func keyRequestError(err error, tokenPath string, noToken error) error {
 	var pe *request.ProviderError
 	switch {
 	case errors.Is(err, request.ErrNoProvider):
-		return noToken
+		if noToken != nil {
+			return noToken
+		}
+		// The file held a token the service rejected, and no request could be
+		// filed. The file is still in place.
+		return err
 	case errors.As(err, &pending):
 		return &keyError{pending.Notice.String() + "\nkey request pending; run this again after approving", err}
 	case errors.Is(err, request.ErrBusy):

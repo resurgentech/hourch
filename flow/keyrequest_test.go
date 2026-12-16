@@ -247,11 +247,12 @@ func TestNameHintWithoutUser(t *testing.T) {
 	}
 }
 
-// T-1: a token in the environment or in the file: no request to the provider,
-// no preflight, no retry; a 401 comes back after exactly one request.
+// T-1: a token the service accepts is not a request and not a preflight.
+// A file token is checked once (GET /v1/stats) while the client is built.
+// An environment token is not checked. A later 401 is the caller's, once.
 func TestT1_TokenOnDiskOrEnvNoPreflightNoRetry(t *testing.T) {
 	p := keyclienttest.NewProvider(t)
-	h := newKeyedHourchd(t, "disk-token-0123456789", 1)
+	h := newKeyedHourchd(t, "disk-token-0123456789", 0)
 	tok, stderr := keyEnv(t, h.srv.URL, p.RequestURL(), true)
 	if err := os.MkdirAll(filepath.Dir(tok), 0o700); err != nil {
 		t.Fatal(err)
@@ -263,11 +264,12 @@ func TestT1_TokenOnDiskOrEnvNoPreflightNoRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRequests(t, h) // nothing sent while building the client
+	wantRequests(t, h, "GET /v1/stats") // the accept check, not a preflight retry
+	h.setRefuse(1)
 	if got := getRun(t, c); got != 401 {
 		t.Fatalf("status %d; want 401", got)
 	}
-	wantRequests(t, h, "GET /v1/runs/r1")
+	wantRequests(t, h, "GET /v1/stats", "GET /v1/runs/r1")
 
 	t.Setenv(EnvHourchdToken, "disk-token-0123456789")
 	h.setRefuse(1)
@@ -278,10 +280,79 @@ func TestT1_TokenOnDiskOrEnvNoPreflightNoRetry(t *testing.T) {
 	if got := getRun(t, c); got != 401 {
 		t.Fatalf("env token: status %d; want 401", got)
 	}
-	wantRequests(t, h, "GET /v1/runs/r1", "GET /v1/runs/r1")
+	wantRequests(t, h, "GET /v1/stats", "GET /v1/runs/r1", "GET /v1/runs/r1")
 	if len(p.Filed()) != 0 || stderr.String() != "" {
 		t.Fatalf("token present, yet filed %v / printed %q", p.Filed(), stderr.String())
 	}
+}
+
+// A file token the service rejects is moved aside and a new key is requested.
+// The environment token is not on this path.
+func TestRejectedFileTokenIsReplaced(t *testing.T) {
+	p := keyclienttest.NewProvider(t)
+	p.SetInterval(1)
+	h := newKeyedHourchd(t, p.Key(), 0)
+	tok, stderr := keyEnv(t, h.srv.URL, p.RequestURL(), true)
+	if err := os.MkdirAll(filepath.Dir(tok), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const old = "old-rejected-token-0123456789\n"
+	if err := os.WriteFile(tok, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Script(keyclienttest.Pending(), keyclienttest.Approved())
+
+	c, err := NewClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "was refused") || !strings.Contains(out, "Approve this key request for ") {
+		t.Fatalf("stderr %q; want the refused line and the notice", out)
+	}
+	noSecret(t, p, out)
+	if b, _ := os.ReadFile(tok); strings.TrimSpace(string(b)) != p.Key() {
+		t.Fatal("new key not stored")
+	}
+	if b, err := os.ReadFile(tok + ".refused"); err != nil || string(b) != old {
+		t.Fatal("rejected key was not kept aside")
+	}
+	if len(p.Filed()) != 1 {
+		t.Fatalf("filed %d", len(p.Filed()))
+	}
+	// The check, its retry, then the preflight with the new key.
+	wantRequests(t, h, "GET /v1/stats", "GET /v1/stats", "GET /v1/stats")
+	if got := getRun(t, c); got != 200 {
+		t.Fatalf("status %d", got)
+	}
+}
+
+// A check that is not a 401 leaves the file and files nothing.
+func TestFileTokenProbeFailureLeavesTheFile(t *testing.T) {
+	p := keyclienttest.NewProvider(t)
+	h := newKeyedHourchd(t, "disk-token-0123456789", 0)
+	h.setFail(1)
+	tok, _ := keyEnv(t, h.srv.URL, p.RequestURL(), true)
+	if err := os.MkdirAll(filepath.Dir(tok), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tok, []byte("disk-token-0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClientFromEnv()
+	if err == nil || !strings.Contains(err.Error(), "could not check the key at "+tok) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(tok); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tok + ".refused"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected file: %v", err)
+	}
+	if len(p.Filed()) != 0 {
+		t.Fatal("filed a request")
+	}
+	wantRequests(t, h, "GET /v1/stats")
 }
 
 // T-10 then T-15 with Wait true: stderr is a terminal. The notice goes to
@@ -542,4 +613,29 @@ func TestT17_SecondCallJoinsNoSecondFiling(t *testing.T) {
 	if err1 == nil || err2 == nil || err1.Error() != err2.Error() || len(p.Filed()) != 1 {
 		t.Fatalf("%v / %v, filed %d", err1, err2, len(p.Filed()))
 	}
+}
+
+// A good key that hourchd refuses once (it has not pulled the key list since
+// the key was issued) is checked again after the retry delay and kept.
+func TestFileTokenRefusedOnceIsKept(t *testing.T) {
+	p := keyclienttest.NewProvider(t)
+	h := newKeyedHourchd(t, "good-token-0123456789", 1)
+	tok, stderr := keyEnv(t, h.srv.URL, p.RequestURL(), false)
+	if err := os.MkdirAll(filepath.Dir(tok), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tok, []byte("good-token-0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Script(keyclienttest.Pending())
+	if _, err := NewClientFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(tok); err != nil || string(b) != "good-token-0123456789\n" {
+		t.Fatalf("token file %q, %v", b, err)
+	}
+	if len(p.Filed()) != 0 || stderr.String() != "" {
+		t.Fatalf("filed %d, stderr %q", len(p.Filed()), stderr.String())
+	}
+	wantRequests(t, h, "GET /v1/stats", "GET /v1/stats")
 }

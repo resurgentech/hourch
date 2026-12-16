@@ -146,16 +146,24 @@ Submitters and operators (`NewClientFromEnv`):
 | `HOURCHD_URL` | hourchd base URL, e.g. `https://hourchd.example.com`. No built-in default: when unset, the one-line file `$XDG_CONFIG_HOME/hourchd/url` or `~/.config/hourchd/url` (`DefaultURLFile()`, beside the token file; whitespace trimmed) is read. With neither, `NewClientFromEnv` fails naming both |
 | `HOURCHD_TOKEN` | Submitter/operator token (wins over the file) |
 | `HOURCHD_TOKEN_FILE` | File with the token; default `$XDG_CONFIG_HOME/hourchd/token` or `~/.config/hourchd/token` |
-| `HOURCHD_KEY_REQUEST_URL` | Where to file a key request when there is no token (below). When unset, hourchd is asked (`GET /v1/key-request`) |
+| `HOURCHD_KEY_REQUEST_URL` | Where to file a key request when there is no token, or the token file's key is refused (below). When unset, hourchd is asked (`GET /v1/key-request`) |
 
 ### Requesting a key on first use
 
 With neither `HOURCHD_TOKEN` nor a token in the token file (missing or empty),
 `NewClientFromEnv` asks a key provider for a personal key, using
 [`keyclient`](https://github.com/resurgentech/keyclient) (package `request`;
-standard library only). The request goes to `HOURCHD_KEY_REQUEST_URL`, else to
-the URL hourchd advertises. When neither gives one, the error is the usual
-"no token" error. The request asks for the role `submitter`, names the tool
+standard library only). A token read from the file is checked first with
+`GET /v1/stats`. If that is refused with `401`, it is sent once more 5 s later,
+because hourchd may not have pulled a new key yet. A second `401` moves that file
+to the same path plus `.refused` and asks for a new key the same way a missing
+file does. A check the service
+accepts uses the key and sends nothing else. Any other result of that check
+leaves the file and returns the error. `HOURCHD_TOKEN` is used as given and
+is not checked. The request goes to `HOURCHD_KEY_REQUEST_URL`, else to
+the URL hourchd advertises. When neither gives one, a missing file keeps the
+usual "no token" error, and a refused file stays where it is. The request asks
+for the role `submitter`, names the tool
 `hourchflow/<module version>`, and suggests the name `$USER@<short host>` (the
 short host alone when `$USER` is empty).
 A person approves it in a browser; the key is then written to the token file
@@ -189,8 +197,9 @@ when `NewClientFromEnv` has just received a key it sends one `GET /v1/stats`
 is refused with `401`, it waits 5 s and sends it once more. This takes at most
 20 s, and its outcome is ignored: the client is returned either way, and the
 caller's own calls (such as the streamed context upload that usually comes
-first) are never retried. With a token already present, nothing of this
-happens and nothing extra is sent.
+first) are never retried. The same preflight runs when a refused file token
+was just replaced. An environment token, and a file token the service
+accepted, do not get it.
 
 TLS uses the system trust store; if hourchd's certificate comes from a
 private CA, install that CA there. The HTTP client has no overall timeout;

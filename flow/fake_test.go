@@ -68,6 +68,12 @@ func newFake(t *testing.T) *fakeHourchd {
 	mux.HandleFunc("POST /v1/contexts", f.postContext)
 	mux.HandleFunc("POST /v1/runs", f.postRun)
 	mux.HandleFunc("GET /v1/runs/{id}", f.getRun)
+	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !f.auth(w, r, testToken) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{})
+	})
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
 		if !f.auth(w, r, testToken) {
 			return

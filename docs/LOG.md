@@ -221,3 +221,14 @@ are appended, never edited in; a hook refuses rewrites.
   empty job id and got a 404. It now waits for content.
 - Tests: three added for `hourchd workers`, red then green. None for the helper.
 - Commits: "hourchd workers, a guide to adding a worker, and an e2e test race".
+
+## 2026-12-16 — XO flow: a refused personal key is replaced
+
+- `NewClientFromEnv` checks a key from the token file with `GET /v1/stats`. A 401 is checked once more 5 s later; a second
+  401 moves the file to `<path>.refused` and requests a new key. Any other failure is returned and the file stays.
+  `HOURCHD_TOKEN` is not checked.
+- The check came from the SHA-512 key change of 2026-12-08 (keyclient v0.2.1, `Options.Accept`), left uncommitted until
+  now. The second check was added in review: hourchd can refuse a good key it has not pulled yet.
+- A client now can't be built from a token file while hourchd is down or answers 5xx.
+- Tests: one added for the second check, red then green. Gate: the `.orch.json` gate green.
+- Commits: "flow: a refused personal key is replaced".
