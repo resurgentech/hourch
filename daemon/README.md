@@ -15,11 +15,11 @@ liveness to powerwarden.
 
 | Path | What |
 |---|---|
-| `cmd/hourchd` | `serve` and `check-config`; Dockerfile |
+| `cmd/hourchd` | `serve`, `check-config` and the API client `worker-token`; Dockerfile |
 | `internal/config` | `config.yaml` parsing; defaults equal `config.yaml.example` |
 | `internal/store` | SQLite schema, migrations and every query |
 | `internal/graph` | Submission validation, effective `depends_on`, `${outputs.<job>.<key>}` substitution |
-| `internal/dispatch` | The engine: submission, lifecycle, one-transaction assignment, leases, reaper, timeouts, cancel, job tokens, live-log upload |
+| `internal/dispatch` | The engine: submission, lifecycle, one-transaction assignment, leases, reaper, timeouts, cancel, job tokens, worker tokens, live-log upload |
 | `internal/wsserver` | `GET /v1/worker/connect` (coder/websocket) |
 | `internal/httpapi` | Every route in the spec; tokens file |
 | `internal/secrets` | Volatile-key AES-256-GCM sealing of run-secrets objects; log redaction |
@@ -51,6 +51,28 @@ workers:               # one per worker id: only /v1/worker/ routes
   builder01: <token>
   tiny-1: <token>
 ```
+
+hourchd reads the file only at start. A worker can also be added while hourchd
+runs: anyone who may submit runs can ask it for a token for a named worker.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" https://hourchd.example.com/v1/workers/vm1/token
+curl -X POST -H "Authorization: Bearer $TOKEN" 'https://hourchd.example.com/v1/workers/vm1/token?replace=true'
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://hourchd.example.com/v1/workers/vm1
+```
+
+The first answers `{"worker_id": "vm1", "token": "hwt_..."}` once: hourchd keeps
+only a hash, so put the token in the worker's `token_file` straight away. The
+second gives the worker a new token and the third removes the worker; both
+refuse the old token and close the worker's connection at once. A worker named
+under `workers:` is changed in the file only (409 `worker_in_file`). Such a
+token is a real permission: its holder can connect a worker that claims any
+tags, and is sent the secrets of the jobs it is given. Revoking a submitter
+does not revoke the worker tokens it requested. See the DESIGN doc, "Security &
+Privacy Considerations".
+
+`hourchd worker-token` does the same from a command line; see
+[Worker tokens from a command line](#worker-tokens-from-a-command-line).
 
 Run secrets have no configuration. hourchd generates a 32-byte key and an
 instance id (ULID) at startup and keeps the key only in memory. A run's
@@ -111,7 +133,7 @@ optional, and setting any of them while `url` is empty is an error.
 `https://hourchd.example.com/` redirects to `/ui/runs` (or to
 `{ui.path_prefix}/ui/runs`). Every `/ui` route needs
 basic auth from `ui.htpasswd_file` (or, with `ui.auth: proxy`, the proxy headers); the POST actions (cancel run, retry run,
-cancel job) also need a same-origin `Origin` or `Referer` (CSRF guard).
+cancel job, request a worker token, remove worker) also need a same-origin `Origin` or `Referer` (CSRF guard).
 
 - **Runs**: newest first, filter by workflow and status; status, number,
   submitter, age, duration, job counts.
@@ -123,11 +145,16 @@ cancel job) also need a same-origin `Origin` or `Referer` (CSRF guard).
 - **Job**: details, attempts, outputs, artifacts (downloads stream through
   hourchd), live log (`EventSource` on `/ui/jobs/{id}/log/stream`, with
   follow).
-- **Workers**: connected and recent workers, current job.
+- **Workers**: connected and recent workers, current job. The form below the
+  list requests a token for a named worker, or replaces the one it has when
+  "replace its token" is checked; the next page shows the token once, so copy
+  it into the worker's `token_file` before leaving. Remove takes a worker's
+  token, row and connection away. Workers named in `tokens_file` are marked as
+  managed there and cannot be changed here.
 - **Header**: ready count, oldest ready age, leased count, connected workers,
   runs holding secrets (what a restart would lose), powerwarden state.
 
-Live updates use `/ui/events` (the `/v1/events` hub). No page shows a secret
+Live updates use `/ui/events` (the `/v1/events` hub). No page shows a run's secret
 value: views carry secret names only, logs and outputs are redacted when
 stored.
 
@@ -159,7 +186,8 @@ With `powerwarden.url` set, hourchd is powerwarden's demand source
 - **At submission** (`POST /v1/runs`, retry, and `?validate_only=true`): a
   job needs a worker whose tags include its tags, plus `docker` for an
   `image` (the dispatch rule). If no worker hourchd has ever seen (the
-  `workers` table, connected or not, until `retention.rows` prunes it)
+  `workers` table, connected or not, until `retention.rows` prunes it or the
+  worker is removed)
   offers that, and, for a job without an image, no powerwarden host that is
   neither locked nor excluded has non-empty tags covering the job's, the
   submission is 422 `unsatisfiable`, one line per job:
@@ -181,6 +209,30 @@ With `powerwarden.url` set, hourchd is powerwarden's demand source
   when hourchd started, whichever is latest. A busy fleet never trips it.
   The first tick that finds a job uncovered logs a warning;
   `/v1/stats.unschedulable_ready` counts such jobs now.
+
+## Worker tokens from a command line
+
+```sh
+hourchd worker-token request --out vm1.token vm1             # a token for a new worker
+hourchd worker-token request --replace --out vm1.token vm1   # a new token; the old one stops working
+hourchd worker-token remove vm1                              # remove the worker
+```
+
+These are clients of the API: they need no `config.yaml` and run on any
+machine. The URL and submitter key are found as for workflow programs
+(`HOURCHD_URL`, `HOURCHD_TOKEN`, `~/.config/hourchd/`; see the
+[`flow` README](../flow/README.md)). Flags come before the worker id.
+
+- The token goes only to the `--out` file (mode 0600), which is the worker's
+  `token_file`; it is never printed. The file is made before hourchd is asked.
+- An existing file is refused. With `--replace` it is swapped once the new token
+  has arrived, and then belongs to the user who ran the command; it must be a
+  regular file, not a link. With `--replace` the file need not exist.
+- A failed request leaves no new file and an old one as it was. If the token
+  was made but could not be saved, or the answer was lost, request another with
+  `--replace`.
+- Exit status: 0 done, 1 refused or failed (hourchd's message is printed), 2
+  wrong usage.
 
 ## Deploy
 

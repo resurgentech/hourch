@@ -14,10 +14,19 @@ Messages are `hourchdprotocol` types
 in [`worker.yaml.example`](worker.yaml.example); unknown keys are a startup
 error. `hourchd_url` (hourchd's worker websocket, e.g.
 `wss://hourchd.example.com/v1/worker/connect`) has no default and is
-required. `worker_id` is required and must equal the name of this worker's token
-in hourchd's `tokens_file`. The token file must be mode 0600 (no group or other
-bits) or the worker refuses to start. Only advertise `capabilities: [docker]`
-on hosts that can run containers.
+required. `worker_id` is required and must be the worker id this worker's token is
+for. The token is either the entry of that name under `workers:` in hourchd's
+`tokens_file`, or one that hourchd made on request
+(`POST /v1/workers/{id}/token`). The token file must be mode 0600 (no group or
+other bits) or the worker refuses to start. Only advertise
+`capabilities: [docker]` on hosts that can run containers.
+
+The worker reads its token file only at start. When its token is replaced,
+hourchd closes the connection and refuses the old token: write the new token to
+the file and restart the worker. Replace it while the worker is idle. A worker
+that was running a job can no longer report it, so the first signal does not
+stop it (see [Stopping](#stopping)); hourchd requeues or fails the job when the
+lease runs out.
 
 ## What a job sees
 

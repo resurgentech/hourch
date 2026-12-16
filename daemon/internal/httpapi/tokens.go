@@ -125,6 +125,32 @@ func (t *Tokens) Lookup(presented string) (name, kind string, ok bool) {
 	return t.names[match], t.kinds[match], true
 }
 
+// HasWorker reports whether tokens_file names a worker with this id. A
+// submitter with the same name does not count.
+func (t *Tokens) HasWorker(id string) bool {
+	for i := range t.names {
+		if t.kinds[i] == KindWorker && t.names[i] == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ClashesWorker reports whether a worker token stored in the database clashes
+// with tokens_file: the file names a worker with this id, or any token in the
+// file (a submitter's too) has this SHA-256 (in hex). The file wins.
+func (t *Tokens) ClashesWorker(id, tokenHash string) bool {
+	if t.HasWorker(id) {
+		return true
+	}
+	for i := range t.hashes {
+		if tokenHash == hex.EncodeToString(t.hashes[i][:]) {
+			return true
+		}
+	}
+	return false
+}
+
 // TakenLocally reports whether a key-list entry clashes with a token loaded
 // from tokens_file: the same name as any submitter or worker, or the same
 // SHA-512 as any token. Bearer lookup stays SHA-256. Local tokens win. The

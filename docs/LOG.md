@@ -155,3 +155,58 @@ are appended, never edited in; a hook refuses rewrites.
   README updated. `go.mod` unchanged.
 - Release (after review): `flow/v0.2.0` moves to the commit that carries this entry.
 - Commits: "B10: preflight GET /v1/stats for a fresh key; name hint without $USER" and "B10: log the follow-up".
+
+## 2026-12-16 — WK1 The docs and the log say the key list holds SHA-512 hashes
+
+- Commit 9fa4020 (after `daemon/v0.4.0`, never logged) moved the daemon to keyclient v0.2.0, whose key list entries
+  carry `sha512`. An entry that clashes with a local token is found by name or SHA-512. Bearer lookup of
+  `tokens_file` stays SHA-256.
+- **Before this daemon is deployed the key provider must serve `sha512` entries.** A list that still carries `sha256`
+  is refused as a bad body, so personal keys would stop working.
+- DESIGN ("Key list") and `config.yaml.example` (`personal_keys.url`) now say SHA-512.
+- Gate: the `.orch.json` gate green on the whole tranche.
+- Commits: 9fa4020 and "WK: a worker token can be requested from hourchd".
+- Report: docs/reports/2026-12-16-WK1-keylist-sha512-docs.md
+
+## 2026-12-16 — WK2 A worker whose token hash is in the database can connect
+
+- Migration 3 adds `worker_tokens` (worker id, SHA-256 of the token, when, who asked). Tokens hourchd makes are `hwt_`
+  and 32 random bytes in hex. Bearer order: `tokens_file`, `hjt_`, `hwt_`, key list; an `hwt_` token never reaches the
+  key list.
+- The file wins a clash: at start hourchd deletes each stored entry whose worker id, or whose token, is in
+  `tokens_file`, logs one warning per entry with the worker id, and starts. `check-config` is unchanged.
+- The SQLite backups hold the hashes: restoring one brings back tokens removed or replaced since.
+- Gate: the `.orch.json` gate green on the whole tranche.
+- Commits: "WK: a worker token can be requested from hourchd".
+- Report: docs/reports/2026-12-16-WK2-worker-token-lookup.md
+
+## 2026-12-16 — WK3 A worker's token can be requested, replaced and removed over the API
+
+- `POST /v1/workers/{id}/token` (201 with the token, once; `?replace=true` replaces) and `DELETE /v1/workers/{id}` (204),
+  for any submitter caller, without a restart. New 409 codes `worker_exists` and `worker_in_file`; spec version 0.4.0.
+- Replacing or removing closes the worker's connection. A removal is a `worker` event with `removed: true`, and the
+  worker no longer counts when a submission is checked. Each success writes an `events` row naming the caller.
+- An added worker can claim any tags and is sent the secrets of its jobs; revoking a submitter does not revoke the
+  worker tokens it requested (DESIGN, Security).
+- Gate: the `.orch.json` gate green on the whole tranche.
+- Commits: "WK: a worker token can be requested from hourchd".
+- Report: docs/reports/2026-12-16-WK3-worker-token-api.md
+
+## 2026-12-16 — WK4 A worker's token can be requested, replaced and removed on the Workers page
+
+- The Workers page has a form that requests or replaces a token, and a Remove button on each listed worker that is not in
+  `tokens_file`. The token is shown once, in the answer to the POST, never in a URL.
+- The page's header shows the number of connected workers instead of a raw Go value.
+- Gate: the `.orch.json` gate green on the whole tranche.
+- Commits: "WK: a worker token can be requested from hourchd".
+- Report: docs/reports/2026-12-16-WK4-worker-token-ui.md
+
+## 2026-12-16 — WK5 A worker's token can be requested, replaced and removed from a command line
+
+- `hourchd worker-token request [--replace] --out FILE ID` and `hourchd worker-token remove ID`: clients of the API that
+  take the URL and key as workflow programs do. The token goes only to FILE (0600), which is made before the request.
+- `daemon` requires `flow v0.2.0` and the `go.work` replace moved with it. `GOWORK=off` builds of `daemon` fail until
+  `api v0.4.0` is published and required.
+- Gate: the `.orch.json` gate green on the whole tranche.
+- Commits: "WK: a worker token can be requested from hourchd".
+- Report: docs/reports/2026-12-16-WK5-worker-token-command.md

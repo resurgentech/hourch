@@ -192,6 +192,9 @@ func Build(cfg config.Config, d Deps) (*App, error) {
 		st.Close()
 		return nil, err
 	}
+	if err := dropClashingWorkerTokens(st, tokens, d.Log); err != nil {
+		return fail(err)
+	}
 	lm, err := logs.New(filepath.Join(cfg.StateDir, "logs"))
 	if err != nil {
 		return fail(err)
@@ -203,6 +206,7 @@ func Build(cfg config.Config, d Deps) (*App, error) {
 		ReaperInterval: cfg.Dispatch.ReaperInterval.D(), DefaultTimeout: cfg.Limits.DefaultTimeout.D(),
 		MaxJobsPerRun: cfg.Limits.MaxJobsPerRun, OutputValueBytes: cfg.Limits.OutputValueBytes,
 		UnschedulableTimeout: cfg.Dispatch.UnschedulableTimeout.D(),
+		WorkerInFile:         tokens.HasWorker,
 	})
 	if err != nil {
 		return fail(err)
@@ -253,6 +257,37 @@ func Build(cfg config.Config, d Deps) (*App, error) {
 	})
 	return &App{Config: cfg, Store: st, Engine: eng, API: srv, Maint: m, Objects: d.Objects, Publisher: pub, KeyList: kl,
 		handler: mux, log: d.Log}, nil
+}
+
+// dropClashingWorkerTokens deletes every worker token in the database that
+// clashes with tokens_file: the file wins. It deletes rather than skips them,
+// so that taking the worker out of the file later does not bring an old token
+// back. The log names the worker only, never the token or its hash.
+func dropClashingWorkerTokens(st *store.Store, tokens *httpapi.Tokens, log *slog.Logger) error {
+	var dropped []string
+	err := st.Tx(func(q store.Q) error {
+		stored, err := q.WorkerTokens()
+		if err != nil {
+			return err
+		}
+		for _, w := range stored {
+			if !tokens.ClashesWorker(w.WorkerID, w.TokenHash) {
+				continue
+			}
+			if err := q.DeleteWorkerToken(w.WorkerID); err != nil {
+				return err
+			}
+			dropped = append(dropped, w.WorkerID)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("worker tokens: %w", err)
+	}
+	for _, id := range dropped {
+		log.Warn("stored worker token deleted: tokens_file names this worker or holds the same token", "worker", id)
+	}
+	return nil
 }
 
 // Handler is the HTTP handler: the web UI under /ui (and the site-root

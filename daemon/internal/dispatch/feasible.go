@@ -86,11 +86,11 @@ func (e *Engine) Validate(ctx context.Context, s graph.Submission) error {
 }
 
 // checkSatisfiable fails with *Unsatisfiable when some job's requirement is
-// covered neither by a worker hourchd has ever seen (connected or not) nor,
-// for a job without an image, by an unlocked, non-excluded powerwarden host
-// with non-empty tags covering the job's. A never-seen host's capabilities
-// are unknown, so hosts never satisfy an image job. Powerwarden is asked
-// only when the workers leave some job uncovered.
+// covered neither by a worker hourchd has ever seen (connected or not, unless
+// it was removed) nor, for a job without an image, by an unlocked,
+// non-excluded powerwarden host with non-empty tags covering the job's. A
+// never-seen host's capabilities are unknown, so hosts never satisfy an image
+// job. Powerwarden is asked only when the workers leave some job uncovered.
 func (e *Engine) checkSatisfiable(ctx context.Context, jobs []graph.Job) error {
 	workers, err := e.o.Store.ListWorkers(time.Time{})
 	if err != nil {

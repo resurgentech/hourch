@@ -98,6 +98,8 @@ type Options struct {
 	// UnschedulableTimeout fails a ready job with no_worker once no
 	// connected worker could run it for this long (0: never).
 	UnschedulableTimeout time.Duration
+	// WorkerInFile reports whether tokens_file names a worker (nil: none).
+	WorkerInFile func(id string) bool
 }
 
 // Conn is one worker transport (the websocket). Send enqueues without
@@ -218,6 +220,8 @@ type fx struct {
 	jobs    map[string]bool
 	runs    map[string]bool
 	workers map[string]bool
+	// removed are the last rows of workers whose row this transaction deleted.
+	removed []store.Worker
 	sends   []send
 	closes  []closeReq
 	logEnds []logEnd
@@ -305,6 +309,9 @@ func (e *Engine) publish(f *fx) {
 			continue
 		}
 		e.o.Hub.Publish(events.TypeWorker, map[string]any{"worker": view.Worker(w)})
+	}
+	for _, w := range f.removed {
+		e.o.Hub.Publish(events.TypeWorker, map[string]any{"worker": view.Worker(w), "removed": true})
 	}
 }
 
@@ -499,18 +506,22 @@ func (e *Engine) Retry(ctx context.Context, by, runID string, secretValues map[s
 	return nr, err
 }
 
-// ---- job tokens ----
+// ---- job and worker tokens ----
 
-func newToken() (token, hash string) {
+func newToken(prefix string) (token, hash string) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	token = "hjt_" + hex.EncodeToString(b)
+	token = prefix + hex.EncodeToString(b)
 	return token, HashToken(token)
 }
 
-// HashToken is the stored form of a job token.
+// NewWorkerToken makes a token for a worker that tokens_file does not name,
+// and its stored form.
+func NewWorkerToken() (token, hash string) { return newToken("hwt_") }
+
+// HashToken is the stored form of a job or worker token.
 func HashToken(token string) string {
 	h := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(h[:])
@@ -527,6 +538,20 @@ func (e *Engine) JobForToken(token string) (store.Job, error) {
 		return store.Job{}, ErrNotFound
 	}
 	return j, err
+}
+
+// WorkerForToken returns the id of the worker whose token is in the database,
+// or ErrNotFound when the token is unknown. Tokens of tokens_file are not
+// looked up here.
+func (e *Engine) WorkerForToken(token string) (string, error) {
+	if !strings.HasPrefix(token, "hwt_") {
+		return "", ErrNotFound
+	}
+	id, err := e.o.Store.WorkerByTokenHash(HashToken(token))
+	if errors.Is(err, store.ErrNotFound) {
+		return "", ErrNotFound
+	}
+	return id, err
 }
 
 // LeasedTo returns job id if it is leased to worker. Errors: ErrNotFound
@@ -867,7 +892,7 @@ func (e *Engine) assign(s *Session) (assigned, changed bool, err error) {
 					continue
 				}
 			}
-			token, hash := newToken()
+			token, hash := newToken("hjt_")
 			j.Status = store.JobLeased
 			j.Attempt++
 			j.LeaseOwner = s.WorkerID

@@ -1,17 +1,18 @@
 // Package ui is hourchd's operator web UI at /ui, or {path_prefix}/ui (docs/DESIGN-hourchd.md
 // "Web UI"): html/template pages, live updates over /ui/events (the same hub
-// as /v1/events), the live job log over /ui/jobs/{id}/log/stream, and three
-// actions (cancel run, retry run, cancel job). Everything is behind htpasswd
-// basic auth (bcrypt only) or, with ui.auth: proxy, behind a reverse proxy
-// that names the user and presents a shared secret (ProxyAuth); POSTs also
-// pass an Origin/Referer check. Log,
+// as /v1/events), the live job log over /ui/jobs/{id}/log/stream, and five
+// actions (cancel run, retry run, cancel job, request a worker token, remove
+// worker). Everything is behind htpasswd basic auth (bcrypt only) or, with
+// ui.auth: proxy, behind a reverse proxy that names the user and presents a
+// shared secret (ProxyAuth); POSTs also pass an Origin/Referer check. Log,
 // artifact and event routes are the API's own handlers, called in process
 // with the UI user as an operator (httpapi.AsUIUser), so downloads stream
 // through hourchd exactly as with a token.
 //
 // No page renders a secret value: views carry secret names only, outputs
 // and logs are redacted when stored (secrets.Redactor, D11), and the assign
-// message is never shown.
+// message is never shown. A worker token is shown once, in the answer to the
+// request that made it.
 package ui
 
 import (
@@ -121,7 +122,7 @@ func New(o Options) (*UI, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range []string{"runs", "run", "job", "workers"} {
+	for _, p := range []string{"runs", "run", "job", "workers", "token"} {
 		t, err := template.Must(root.Clone()).ParseFS(assets, "templates/"+p+".html")
 		if err != nil {
 			return nil, err
@@ -160,9 +161,14 @@ func (u *UI) Register(mux *http.ServeMux) {
 		return "/v1/jobs/" + url.PathEscape(r.PathValue("id")) + "/artifacts/" + artPath(r.PathValue("path"))
 	}))
 	get(b+"/workers", http.HandlerFunc(u.workers))
+	get(b+"/workers/token", http.HandlerFunc(u.tokenPage))
 	post(b+"/runs/{id}/cancel", u.postCancelRun)
 	post(b+"/runs/{id}/retry", u.postRetryRun)
 	post(b+"/jobs/{id}/cancel", u.postCancelJob)
+	// The worker is a form field, not a path segment: "." and ".." are worker
+	// ids, and a browser drops them from a path.
+	post(b+"/workers/token", u.postWorkerToken)
+	post(b+"/workers/remove", u.postRemoveWorker)
 }
 
 // ---- auth, CSRF, forwarding ----
@@ -495,20 +501,45 @@ func (u *UI) job(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("%s/jobs/%s/log/stream?attempt=%d", u.base, url.PathEscape(id), attempt), store.TerminalJob(j.Status)})
 }
 
+type workerRow struct {
+	api.Worker
+	InFile bool // named in tokens_file, so managed there
+}
+
 func (u *UI) workers(w http.ResponseWriter, r *http.Request) {
 	ws, err := u.eng.Store().ListWorkers(u.eng.Clock().Now().Add(-u.o.WorkerRetention))
 	if err != nil {
 		u.fail(w, err)
 		return
 	}
-	out := make([]api.Worker, 0, len(ws))
+	rows := make([]workerRow, 0, len(ws))
 	for _, wk := range ws {
-		out = append(out, view.Worker(wk))
+		rows = append(rows, workerRow{Worker: view.Worker(wk), InFile: u.eng.WorkerInFile(wk.ID)})
 	}
 	u.render(w, r, "workers", struct {
 		header
-		Workers []api.Worker
-	}{u.header(r, "workers"), out})
+		Rows []workerRow
+	}{u.header(r, "workers"), rows})
+}
+
+// renderToken shows a new worker token. It stands outside the live region,
+// which a refresh replaces.
+func (u *UI) renderToken(w http.ResponseWriter, r *http.Request, worker, token string) {
+	u.render(w, r, "token", struct {
+		header
+		Worker, Token string
+	}{u.header(r, "workers"), worker, token})
+}
+
+// tokenPage serves the script on the page that answers postWorkerToken: it
+// refreshes the live region from the same path, and that region has no token.
+// There is nothing else to see here, so a browser is sent to the workers.
+func (u *UI) tokenPage(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Partial") != "1" {
+		http.Redirect(w, r, u.base+"/workers", http.StatusSeeOther)
+		return
+	}
+	u.renderToken(w, r, "", "")
 }
 
 // ---- actions ----
@@ -580,6 +611,28 @@ func (u *UI) postCancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 	u.log.Info("ui: cancel job", "job", id, "user", user(r), "error", err)
 	u.back(w, r, "/jobs/"+url.PathEscape(id), err, "cancel requested")
+}
+
+// postWorkerToken answers with the page that shows the token, never with a
+// redirect: back puts its message in the URL. The engine logs a success.
+func (u *UI) postWorkerToken(w http.ResponseWriter, r *http.Request) {
+	id, replace := r.PostFormValue("worker"), r.PostFormValue("replace") == "true"
+	token, err := u.eng.RequestWorkerToken("ui:"+user(r), id, replace)
+	if err != nil {
+		u.log.Info("ui: request worker token", "worker", id, "replace", replace, "user", user(r), "error", err)
+		u.back(w, r, "/workers", err, "")
+		return
+	}
+	u.renderToken(w, r, id, token)
+}
+
+func (u *UI) postRemoveWorker(w http.ResponseWriter, r *http.Request) {
+	id := r.PostFormValue("worker")
+	err := u.eng.RemoveWorker("ui:"+user(r), id)
+	if err != nil {
+		u.log.Info("ui: remove worker", "worker", id, "user", user(r), "error", err)
+	}
+	u.back(w, r, "/workers", err, "worker "+id+" removed")
 }
 
 // ---- formatting ----

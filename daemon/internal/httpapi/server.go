@@ -149,6 +149,8 @@ func (s *Server) routes() []route {
 		{"GET", "/v1/jobs/{id}/artifacts", sub, s.listJobArtifacts},
 		{"GET", "/v1/jobs/{id}/artifacts/{path...}", sub, s.getJobArtifact},
 		{"GET", "/v1/workers", sub, s.listWorkers},
+		{"DELETE", "/v1/workers/{id}", sub, s.removeWorker},
+		{"POST", "/v1/workers/{id}/token", sub, s.requestWorkerToken},
 		{"POST", "/v1/counters/{name}/next", subOrJob, s.nextCounter},
 		{"GET", "/v1/builds", sub, s.listBuilds},
 		{"PUT", "/v1/builds/{type}/{flavour}/{num}", jobOnly, s.putBuild},
@@ -223,6 +225,17 @@ func (s *Server) authenticate(r *http.Request, kinds []string) (caller, int) {
 			return caller{}, http.StatusInternalServerError
 		}
 		c = caller{kind: KindJob, name: "job:" + j.ID, job: j}
+	} else if strings.HasPrefix(tok, "hwt_") {
+		// Nor do the worker tokens hourchd makes.
+		id, err := s.eng.WorkerForToken(tok)
+		if errors.Is(err, dispatch.ErrNotFound) {
+			return caller{}, http.StatusUnauthorized
+		}
+		if err != nil {
+			s.log.Error("worker token lookup", "error", err)
+			return caller{}, http.StatusInternalServerError
+		}
+		c = caller{kind: KindWorker, name: id}
 	} else if s.o.KeyList != nil && slices.Contains(kinds, KindSubmitter) {
 		// Only routes a submitter may call consult the list; a pulled key is
 		// never a worker or a job.

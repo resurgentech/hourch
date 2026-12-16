@@ -122,7 +122,7 @@ func TestMigrationDropsRunSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v, _ := s.SchemaVersion(); v != 2 {
+	if v, _ := s.SchemaVersion(); v != 3 {
 		t.Fatalf("version = %d", v)
 	}
 	if _, err := s.DB().Exec(`SELECT 1 FROM run_secrets`); err == nil {
@@ -143,5 +143,119 @@ func TestMigrationDropsRunSecrets(t *testing.T) {
 	}
 	if _, err := s.GetSecretObject("R"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("row survived")
+	}
+}
+
+// Migration 3 adds worker_tokens; a version 2 database keeps its data.
+func TestMigrationAddsWorkerTokens(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", "file:"+p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		migrations[0],
+		migrations[1],
+		`CREATE TABLE schema_version (version INTEGER NOT NULL)`,
+		`INSERT INTO schema_version (version) VALUES (2)`,
+		`INSERT INTO runs (id, workflow, number, params_json, status, submitted_by, created_at) VALUES ('R', 'wf', 7, '{}', 'running', 't', 'x')`,
+		`INSERT INTO secret_objects (run_id, object, instance_id, created_at) VALUES ('R', 'secrets/I/R', 'I', 'x')`,
+		`INSERT INTO counters (name, value) VALUES ('build:hello:a', 41)`,
+		`INSERT INTO workers (id, hostname, tags_json, capabilities_json, connected, last_seen) VALUES ('w1', 'h', '["tiny"]', '[]', 0, 'x')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if v, _ := s.SchemaVersion(); v != 3 {
+		t.Fatalf("version = %d", v)
+	}
+	if r, err := s.GetRun("R"); err != nil || r.Number != 7 {
+		t.Fatalf("run = %+v %v", r, err)
+	}
+	if o, err := s.GetSecretObject("R"); err != nil || o.Object != "secrets/I/R" {
+		t.Fatalf("secret object = %+v %v", o, err)
+	}
+	if v, err := s.NextCounter("build:hello:a"); err != nil || v != 42 {
+		t.Fatalf("counter = %d %v", v, err)
+	}
+	if w, err := s.GetWorker("w1"); err != nil || w.Hostname != "h" || len(w.Tags) != 1 {
+		t.Fatalf("worker = %+v %v", w, err)
+	}
+	if list, err := s.WorkerTokens(); err != nil || len(list) != 0 {
+		t.Fatalf("worker tokens after the upgrade = %d %v", len(list), err)
+	}
+}
+
+func TestWorkerTokens(t *testing.T) {
+	s, _ := open(t)
+	now := time.Date(2026, 12, 16, 9, 0, 0, 5, time.UTC)
+	b := WorkerToken{WorkerID: "b", TokenHash: "hash-b", CreatedAt: now, CreatedBy: "ui:ops"}
+	a := WorkerToken{WorkerID: "a", TokenHash: "hash-a", CreatedAt: now, CreatedBy: "jared"}
+	for _, w := range []WorkerToken{b, a} {
+		if err := s.InsertWorkerToken(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if list, err := s.WorkerTokens(); err != nil || len(list) != 2 || list[0] != a || list[1] != b {
+		t.Fatalf("list = %+v %v", list, err)
+	}
+	// One token per worker, one worker per token.
+	if err := s.InsertWorkerToken(WorkerToken{WorkerID: "a", TokenHash: "hash-c", CreatedAt: now}); err == nil {
+		t.Fatal("a second token for one worker was stored")
+	}
+	if err := s.InsertWorkerToken(WorkerToken{WorkerID: "c", TokenHash: "hash-a", CreatedAt: now}); err == nil {
+		t.Fatal("one token was stored for two workers")
+	}
+	if id, err := s.WorkerByTokenHash("hash-b"); err != nil || id != "b" {
+		t.Fatalf("by hash = %q %v", id, err)
+	}
+	for _, h := range []string{"hash-c", ""} {
+		if _, err := s.WorkerByTokenHash(h); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("by unknown hash %q: %v", h, err)
+		}
+	}
+	for id, want := range map[string]bool{"a": true, "b": true, "c": false} {
+		if has, err := s.HasWorkerToken(id); err != nil || has != want {
+			t.Fatalf("HasWorkerToken(%q) = %v %v", id, has, err)
+		}
+	}
+	if err := s.DeleteWorkerToken("b"); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasWorkerToken("b"); err != nil || has {
+		t.Fatalf("HasWorkerToken after the delete = %v %v", has, err)
+	}
+	if _, err := s.WorkerByTokenHash("hash-b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after the delete: %v", err)
+	}
+	if id, err := s.WorkerByTokenHash("hash-a"); err != nil || id != "a" {
+		t.Fatalf("the other entry = %q %v", id, err)
+	}
+}
+
+func TestDeleteWorker(t *testing.T) {
+	s, _ := open(t)
+	for _, id := range []string{"a", "b"} {
+		if err := s.UpsertWorker(Worker{ID: id, Connected: true, LastSeen: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // deleting a worker that is not there is no error
+		if err := s.DeleteWorker("a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.GetWorker("a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after the delete: %v", err)
+	}
+	if _, err := s.GetWorker("b"); err != nil {
+		t.Fatalf("the other worker: %v", err)
 	}
 }

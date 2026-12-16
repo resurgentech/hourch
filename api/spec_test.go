@@ -110,6 +110,8 @@ func TestDesignRoutesPresent(t *testing.T) {
 		"GET /v1/jobs/{id}/artifacts/{path}",
 		"POST /v1/jobs/{id}/cancel",
 		"GET /v1/workers",
+		"DELETE /v1/workers/{id}",
+		"POST /v1/workers/{id}/token",
 		"POST /v1/counters/{name}/next",
 		"PUT /v1/builds/{type}/{flavour}/{num}",
 		"GET /v1/builds",
@@ -216,9 +218,91 @@ func TestErrorCodes(t *testing.T) {
 		enum[v.(string)] = true
 	}
 	for _, c := range []string{"bad_request", "checksum_mismatch", "unauthorized", "forbidden", "not_found",
-		"not_leased", "too_large", "invalid_graph", "missing_secret", "context_not_found", "internal", "unavailable"} {
+		"not_leased", "worker_exists", "worker_in_file", "too_large", "invalid_graph", "missing_secret", "context_not_found", "internal", "unavailable"} {
 		if !enum[c] {
 			t.Errorf("ErrorCode enum lacks %q", c)
+		}
+	}
+}
+
+// TestWorkerTokenSpec checks the two routes that add and remove workers: the
+// 201 carries the worker id and the token and may not be cached, no other
+// schema has a token, every refusal has a response, and `removed` is an
+// optional property of the event, not of the worker.
+func TestWorkerTokenSpec(t *testing.T) {
+	file, _ := loadSpecs(t)
+	if file.Info.Version != "0.4.0" {
+		t.Errorf("version %s, want 0.4.0", file.Info.Version)
+	}
+	ops := allOps(file)
+	post, del := ops["POST /v1/workers/{id}/token"], ops["DELETE /v1/workers/{id}"]
+	if post == nil || del == nil {
+		t.Fatal("the worker token routes are missing")
+	}
+	for _, c := range []struct {
+		name     string
+		op       *openapi3.Operation
+		statuses []int
+	}{
+		{"POST", post, []int{201, 400, 401, 403, 404, 409}},
+		{"DELETE", del, []int{204, 400, 401, 403, 404, 409}},
+	} {
+		for _, s := range c.statuses {
+			if c.op.Responses.Status(s) == nil {
+				t.Errorf("%s has no %d response", c.name, s)
+			}
+		}
+	}
+	if p := post.Parameters.GetByInAndName("query", "replace"); p == nil || p.Required || p.Schema.Value.Default != false {
+		t.Error("POST needs an optional query parameter replace, default false")
+	}
+	created := post.Responses.Status(201).Value
+	if created.Headers["Cache-Control"] == nil {
+		t.Error("the 201 does not document Cache-Control")
+	}
+	if ref := created.Content["application/json"].Schema.Ref; ref != "#/components/schemas/WorkerToken" {
+		t.Errorf("201 schema %q, want WorkerToken", ref)
+	}
+	req := append([]string{}, file.Components.Schemas["WorkerToken"].Value.Required...)
+	sort.Strings(req)
+	if strings.Join(req, ",") != "token,worker_id" {
+		t.Errorf("WorkerToken required %v, want token and worker_id", req)
+	}
+	for name, s := range file.Components.Schemas {
+		if name == "WorkerToken" {
+			continue
+		}
+		if _, ok := s.Value.Properties["token"]; ok {
+			t.Errorf("schema %s has a token", name)
+		}
+	}
+	ev := file.Components.Schemas["WorkerEvent"].Value
+	if p := ev.Properties["removed"]; p == nil || !p.Value.Type.Is("boolean") {
+		t.Error("WorkerEvent has no boolean removed")
+	}
+	for _, r := range ev.Required {
+		if r == "removed" {
+			t.Error("WorkerEvent.removed must be optional")
+		}
+	}
+	if _, ok := file.Components.Schemas["Worker"].Value.Properties["removed"]; ok {
+		t.Error("removed belongs to the event, not to Worker")
+	}
+}
+
+// TestSpecNamesBothSourcesOfTokens checks that the authentication text does not
+// claim that every token is named in tokens_file.
+func TestSpecNamesBothSourcesOfTokens(t *testing.T) {
+	file, _ := loadSpecs(t)
+	for name, text := range map[string]string{
+		"conventions": file.Info.Description,
+		"bearerAuth":  file.Components.SecuritySchemes["bearerAuth"].Value.Description,
+	} {
+		if !strings.Contains(text, "tokens_file") || !strings.Contains(text, "POST /v1/workers/{id}/token") {
+			t.Errorf("%s: want both tokens_file and POST /v1/workers/{id}/token", name)
+		}
+		if strings.Contains(text, "Tokens are named in `tokens_file`.") {
+			t.Errorf("%s still says every token is named in tokens_file", name)
 		}
 	}
 }

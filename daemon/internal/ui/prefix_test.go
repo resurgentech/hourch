@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -76,10 +75,6 @@ func (e *uenv) fixture() (pages []string, runID, jobID, otherRun string) {
 	return pages, run.ID, secretJob.ID, other.ID
 }
 
-// ptrRe masks pointer addresses: the workers page header prints a Go value
-// (an existing quirk, outside this step) whose pointer differs per render.
-var ptrRe = regexp.MustCompile(`0x[0-9a-f]+`)
-
 // Empty prefix is the existing UI; a prefixed UI renders the same pages
 // with /p/ui where the plain one has /ui.
 func TestPathPrefixPagesMatchUnprefixed(t *testing.T) {
@@ -105,7 +100,7 @@ func TestPathPrefixPagesMatchUnprefixed(t *testing.T) {
 			}
 			// The prefixed page also carries data-base on <body>; the plain one has none.
 			got := strings.Replace(strings.ReplaceAll(pre, "/p/ui", "/ui"), `<body data-base="/ui">`, "<body>", 1)
-			if ptrRe.ReplaceAllString(got, "0x") != ptrRe.ReplaceAllString(plain, "0x") {
+			if got != plain {
 				t.Errorf("%s (partial=%v): prefixed body differs from plain\nplain:    %s\nprefixed: %s", pg, partial, plain, got)
 			}
 			if !partial && !strings.Contains(plain, `href="/ui/runs"`) {

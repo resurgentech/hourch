@@ -2,6 +2,7 @@ package ui_test
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,12 +54,17 @@ func proxyConfig(t *testing.T, mode os.FileMode, content string) config.Config {
 
 func proxySetup(t *testing.T, prefix string) *uenv {
 	t.Helper()
+	return proxySetupLog(t, prefix, quiet())
+}
+
+func proxySetupLog(t *testing.T, prefix string, log *slog.Logger) *uenv {
+	t.Helper()
 	cfg := proxyConfig(t, 0o600, "\n  "+pSecret1+"  \r\n"+pSecret2+"\n")
 	cfg.UI.PathPrefix = prefix
 	clk := clock.NewFake(time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC))
 	obj := objects.NewMem()
 	obj.Now = clk.Now
-	a, err := app.Build(cfg, app.Deps{Clock: clk, Objects: obj, Log: quiet()})
+	a, err := app.Build(cfg, app.Deps{Clock: clk, Objects: obj, Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}

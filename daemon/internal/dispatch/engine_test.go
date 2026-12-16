@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -873,6 +874,41 @@ func TestJobTokenValidOnlyWhileLeased(t *testing.T) {
 	_ = e.st.DB().QueryRow(`SELECT COUNT(*) FROM jobs WHERE job_token_hash = ?`, a.JobToken).Scan(&hashes)
 	if hashes != 0 {
 		t.Fatal("token stored in plaintext")
+	}
+}
+
+// A worker token is found by its hash, and only behind its own prefix; a job
+// token is never a worker's.
+func TestWorkerForToken(t *testing.T) {
+	e := newEnv(t)
+	tok, hash := NewWorkerToken()
+	if raw, err := hex.DecodeString(strings.TrimPrefix(tok, "hwt_")); !strings.HasPrefix(tok, "hwt_") || err != nil || len(raw) != 32 {
+		t.Fatal("a worker token is not hwt_ and 32 bytes in hex")
+	}
+	if hash != HashToken(tok) {
+		t.Fatal("the hash is not the token's")
+	}
+	if _, err := e.eng.WorkerForToken(tok); !errors.Is(err, ErrNotFound) {
+		t.Fatal("unknown token accepted")
+	}
+	e.submit(nil, job("j"))
+	_, c := e.connect("w", nil, nil, "")
+	jobTok := lastAssign(t, c).JobToken
+	for id, h := range map[string]string{"vm1": hash, "vm2": HashToken("no-prefix"), "vm3": HashToken(jobTok)} {
+		if err := e.st.InsertWorkerToken(store.WorkerToken{WorkerID: id, TokenHash: h, CreatedAt: e.clk.Now(), CreatedBy: "t"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if id, err := e.eng.WorkerForToken(tok); err != nil || id != "vm1" {
+		t.Fatalf("lookup = %q %v", id, err)
+	}
+	for _, other := range []string{"no-prefix", jobTok, "hwt_", ""} {
+		if _, err := e.eng.WorkerForToken(other); !errors.Is(err, ErrNotFound) {
+			t.Fatal("a token without its own entry or prefix was accepted")
+		}
+	}
+	if _, err := e.eng.JobForToken(tok); !errors.Is(err, ErrNotFound) {
+		t.Fatal("a worker token passed as a job token")
 	}
 }
 

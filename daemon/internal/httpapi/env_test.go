@@ -42,6 +42,7 @@ type env struct {
 	cfg  config.Config
 	clk  *clock.Fake
 	obj  *objects.Mem
+	log  *slog.Logger // nil: testLog
 	a    *app.App
 	srv  *httptest.Server
 	stop func()
@@ -80,7 +81,11 @@ func newEnv(t *testing.T, tweak func(*config.Config)) *env {
 
 func (e *env) start() {
 	e.t.Helper()
-	a, err := app.Build(e.cfg, app.Deps{Clock: e.clk, Objects: e.obj, Log: testLog()})
+	log := e.log
+	if log == nil {
+		log = testLog()
+	}
+	a, err := app.Build(e.cfg, app.Deps{Clock: e.clk, Objects: e.obj, Log: log})
 	if err != nil {
 		e.t.Fatal(err)
 	}

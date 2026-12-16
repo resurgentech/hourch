@@ -2,6 +2,8 @@
 //
 //	hourchd serve        [--config /etc/hourchd/config.yaml]
 //	hourchd check-config [--config /etc/hourchd/config.yaml]
+//	hourchd worker-token request [--replace] --out FILE ID
+//	hourchd worker-token remove ID
 package main
 
 import (
@@ -27,7 +29,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
   hourchd serve        [--config %[1]s]
   hourchd check-config [--config %[1]s]
-`, defaultConfig)
+%[2]s`, defaultConfig, workerTokenUsage)
 }
 
 func main() {
@@ -43,6 +45,8 @@ func main() {
 		err = serve(ctx, os.Args[2:])
 	case "check-config":
 		err = checkConfig(os.Args[2:])
+	case "worker-token":
+		os.Exit(workerToken(ctx, os.Args[2:], os.Stdout, os.Stderr))
 	case "-h", "--help", "help":
 		usage()
 		return

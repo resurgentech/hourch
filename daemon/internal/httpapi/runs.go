@@ -294,6 +294,53 @@ func (s *Server) listWorkers(w http.ResponseWriter, r *http.Request, _ caller) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// workerError maps an error of RequestWorkerToken or RemoveWorker to a
+// response.
+func (s *Server) workerError(w http.ResponseWriter, err error) {
+	var br *graph.BadRequest
+	switch {
+	case errors.As(err, &br):
+		badRequest(w, "%s", br.Msg)
+	case errors.Is(err, dispatch.ErrNotFound):
+		notFound(w, "%s", err)
+	case errors.Is(err, dispatch.ErrWorkerExists):
+		writeError(w, http.StatusConflict, api.ErrorCodeWorkerExists, err.Error())
+	case errors.Is(err, dispatch.ErrWorkerInFile):
+		writeError(w, http.StatusConflict, api.ErrorCodeWorkerInFile, err.Error())
+	default:
+		s.internal(w, err)
+	}
+}
+
+// requestWorkerToken answers with the token; nothing else ever shows it.
+func (s *Server) requestWorkerToken(w http.ResponseWriter, r *http.Request, c caller) {
+	replace := false
+	if v := r.URL.Query().Get("replace"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			badRequest(w, "replace must be true or false")
+			return
+		}
+		replace = b
+	}
+	id := r.PathValue("id")
+	token, err := s.eng.RequestWorkerToken(c.name, id, replace)
+	if err != nil {
+		s.workerError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, api.WorkerToken{WorkerId: id, Token: token})
+}
+
+func (s *Server) removeWorker(w http.ResponseWriter, r *http.Request, c caller) {
+	if err := s.eng.RemoveWorker(c.name, r.PathValue("id")); err != nil {
+		s.workerError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) nextCounter(w http.ResponseWriter, r *http.Request, c caller) {
 	name := r.PathValue("name")
 	if !graph.CounterRe.MatchString(name) {

@@ -21,13 +21,17 @@ info:
     - Durations are integer seconds in fields named `*_seconds`.
     - Every 4xx and 5xx response with a body carries the `Error` body.
     - Authentication: every `/v1` route except `GET /v1/healthz` and
-      `GET /v1/key-request` requires `Authorization: Bearer <token>`. Tokens are named in `tokens_file`.
+      `GET /v1/key-request` requires `Authorization: Bearer <token>`.
       There are three kinds:
         - **submitter/operator tokens** (`bearerAuth`): every route outside
-          `/v1/worker/`, except `PUT /v1/builds/...`.
+          `/v1/worker/`, except `PUT /v1/builds/...`. They are named in
+          `tokens_file`, or are personal keys from the key list
+          (`personal_keys.url`).
         - **worker tokens** (`bearerAuth`, the token's name is the worker id):
-          only `/v1/worker/` routes. A worker token on any other route, or a
-          submitter token on a `/v1/worker/` route, is 403 `forbidden`.
+          only `/v1/worker/` routes. They are named in `tokens_file`, or made
+          by hourchd (`POST /v1/workers/{id}/token`). A worker token on any
+          other route, or a submitter token on a `/v1/worker/` route, is 403
+          `forbidden`.
         - **job tokens** (`jobToken`, `HOURCH_JOB_TOKEN`): minted per
           assignment, valid only while that job is `leased`, and accepted only
           on `POST /v1/counters/{name}/next` and `PUT /v1/builds/...`.
@@ -49,7 +53,7 @@ info:
       the server enforces its configured values.
 
     The web UI (`/ui`, HTML, basic auth) is not part of this spec.
-  version: 0.3.0
+  version: 0.4.0
 servers:
   - url: http://localhost:8093
     description: local default; use your deployment's URL
@@ -176,7 +180,7 @@ paths:
         job's `tags`, plus the `docker` capability when it has an `image`
         (the dispatch rule). It is satisfiable when some worker hourchd has
         ever seen (any row of `GET /v1/workers`' table, connected or not,
-        until `retention.rows` prunes it) has those tags and capabilities,
+        until `retention.rows` prunes it or the worker is removed) has those tags and capabilities,
         or, for a job without an `image` only, when some powerwarden host
         that is neither locked nor excluded has non-empty tags including
         the job's (a host never seen as a worker has unknown capabilities,
@@ -563,6 +567,98 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+  /v1/workers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkerId'
+    delete:
+      tags: [workers]
+      summary: Remove a worker and its token
+      description: |
+        Deletes the token hourchd made for the worker and the worker's row in
+        `GET /v1/workers`, and closes its connection. A worker that hourchd
+        still lists but that has no token (one taken out of `tokens_file`) can
+        be removed too. A worker named in `tokens_file` cannot: 409
+        `worker_in_file`. An id hourchd does not know is 404.
+
+        A job the worker was running stays `leased` until its lease runs out,
+        and then is requeued or fails `lease_expired` as for any lost worker.
+        The removed worker no longer counts when a submission is checked. If
+        it was listed, `/v1/events` carries a `worker` event with
+        `removed: true`.
+      operationId: removeWorker
+      responses:
+        '204':
+          description: Removed
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/WorkerConflict'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v1/workers/{id}/token:
+    parameters:
+      - $ref: '#/components/parameters/WorkerId'
+    post:
+      tags: [workers]
+      summary: Request a token for a worker
+      description: |
+        hourchd makes a token for the worker `{id}` and returns it once: it
+        keeps only a hash, so a lost token cannot be shown again, only
+        replaced. The token works at once, without a restart, and until it is
+        replaced or the worker is removed. The worker need not exist yet.
+
+        A worker that already has a token from hourchd is 409 `worker_exists`,
+        so a reused name does not cut off a working worker. With
+        `replace=true` the worker gets a new token, the old one stops working
+        and the worker's connection is closed; a worker without a token from
+        hourchd is then 404. A job the worker was running keeps its lease, so
+        a worker that returns with the new token in time re-attaches to it.
+
+        A worker named in `tokens_file` is managed there only: 409
+        `worker_in_file`, with or without `replace=true`.
+
+        A worker token is a real permission: its holder can connect a worker
+        that claims any tags, and is then sent the secrets of the jobs it is
+        given.
+      operationId: requestWorkerToken
+      parameters:
+        - name: replace
+          in: query
+          required: false
+          description: Replace the token the worker has. The old token stops working.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '201':
+          description: The new token. No other response carries it.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerToken'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/WorkerConflict'
+        '500':
+          $ref: '#/components/responses/Internal'
   /v1/counters/{name}/next:
     parameters:
       - $ref: '#/components/parameters/CounterName'
@@ -691,6 +787,9 @@ paths:
         gets every event still in the ring (`events.ring_size`, default 1000)
         or a `resync` event telling it to re-read the list routes. A comment
         heartbeat (`: heartbeat`) is sent every `events.heartbeat` (15s).
+
+        A worker removed with `DELETE /v1/workers/{id}` is announced as a
+        `worker` event with `removed: true`.
       operationId: streamEvents
       parameters:
         - name: Last-Event-ID
@@ -953,9 +1052,10 @@ components:
       type: http
       scheme: bearer
       description: |
-        Named token from `tokens_file`: a submitter/operator token (every
-        route outside `/v1/worker/`) or a per-worker token (only
-        `/v1/worker/` routes; its name is the worker id).
+        A submitter/operator token (every route outside `/v1/worker/`), named
+        in `tokens_file` or taken from the key list, or a per-worker token
+        (only `/v1/worker/` routes; its name is the worker id), named in
+        `tokens_file` or made by `POST /v1/workers/{id}/token`.
     jobToken:
       type: http
       scheme: bearer
@@ -976,6 +1076,13 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/Ulid'
+    WorkerId:
+      name: id
+      in: path
+      required: true
+      description: The worker id (`worker_id` in the worker's config).
+      schema:
+        $ref: '#/components/schemas/WorkerId'
     ArtifactPath:
       name: path
       in: path
@@ -1037,13 +1144,19 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     NotFound:
-      description: '`not_found`: unknown run, job, workflow run number, artifact, log attempt or input.'
+      description: '`not_found`: unknown run, job, workflow run number, artifact, log attempt, input or worker.'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
     NotLeased:
       description: '`not_leased`: the job is not currently leased to the calling worker.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    WorkerConflict:
+      description: '`worker_exists`: the worker already has a token from hourchd (only `POST`, without `replace=true`); `worker_in_file`: the worker is named in `tokens_file`.'
       content:
         application/json:
           schema:
@@ -1102,6 +1215,10 @@ components:
         - `forbidden` (403): token kind not accepted on this route.
         - `not_found` (404): unknown resource.
         - `not_leased` (409): worker data route for a job not leased to the caller.
+        - `worker_exists` (409): the worker already has a token from hourchd; ask for a
+          replacement, or use another worker id.
+        - `worker_in_file` (409): the worker is named in `tokens_file`; change it there and
+          restart hourchd.
         - `too_large` (413): body over a configured limit.
         - `invalid_graph` (422): duplicate names, unknown references, cycle, too many jobs.
         - `missing_secret` (422): a job names a secret the submission did not send (on retry: that
@@ -1120,6 +1237,8 @@ components:
         - forbidden
         - not_found
         - not_leased
+        - worker_exists
+        - worker_in_file
         - too_large
         - invalid_graph
         - missing_secret
@@ -1564,6 +1683,20 @@ components:
           format: int64
         sha256:
           $ref: '#/components/schemas/Sha256'
+    WorkerId:
+      type: string
+      pattern: '^[A-Za-z0-9_.-]{1,128}$'
+      example: node01
+    WorkerToken:
+      type: object
+      description: A worker token hourchd just made. It is shown only here.
+      required: [worker_id, token]
+      properties:
+        worker_id:
+          $ref: '#/components/schemas/WorkerId'
+        token:
+          type: string
+          description: The worker's bearer token; put it in the worker's `token_file`.
     Worker:
       type: object
       required: [id, hostname, tags, capabilities, connected, current_job, last_seen]
@@ -1692,6 +1825,11 @@ components:
           enum: [worker]
         worker:
           $ref: '#/components/schemas/Worker'
+        removed:
+          type: boolean
+          description: |
+            Present and true when the worker was removed. `worker` is then its
+            last state, with `connected: false`; it is no longer listed.
     ResyncEvent:
       type: object
       description: The requested `Last-Event-ID` is no longer in the ring; re-read the list routes.

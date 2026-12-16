@@ -1,6 +1,6 @@
 // Package store is hourchd's SQLite state: runs, jobs, secret-object
 // ownership, outputs,
-// artifacts, counters, builds, workers and events.
+// artifacts, counters, builds, workers, worker tokens and events.
 //
 // One *sql.DB with a single connection (SetMaxOpenConns(1)), WAL,
 // busy_timeout=5000, foreign keys on, and a schema version table with
@@ -85,6 +85,9 @@ func parseTSPtr(ns sql.NullString) *time.Time {
 //   - migration 2 replaces run_secrets (sealed values in SQLite) with
 //     secret_objects: values live sealed in the object store under a
 //     volatile key; SQLite records only which object hourchd owns for a run.
+//   - migration 3 adds worker_tokens: the tokens of workers that tokens_file
+//     does not name, as hashes. They are not columns of workers because
+//     PruneRows deletes the workers rows of long-disconnected workers.
 //   - builds.run_id / job_id carry no foreign key: build records outlive
 //     pruned runs (build numbers are history).
 var migrations = []string{
@@ -211,6 +214,13 @@ CREATE TABLE secret_objects (
   object      TEXT NOT NULL,
   instance_id TEXT NOT NULL,
   created_at  TEXT NOT NULL
+);`,
+	// 3: tokens of workers that tokens_file does not name.
+	`CREATE TABLE worker_tokens (
+  worker_id  TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL
 );`,
 }
 
@@ -1008,6 +1018,74 @@ func (q Q) ListWorkers(since time.Time) ([]Worker, error) {
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// DeleteWorker removes a worker's row.
+func (q Q) DeleteWorker(id string) error {
+	_, err := q.x.Exec(`DELETE FROM workers WHERE id = ?`, id)
+	return err
+}
+
+// ---- worker tokens ----
+
+// WorkerToken is a row of worker_tokens: the token of a worker that
+// tokens_file does not name. TokenHash is the token's SHA-256 in hex; the
+// token itself is never stored.
+type WorkerToken struct {
+	WorkerID, TokenHash string
+	CreatedAt           time.Time
+	CreatedBy           string
+}
+
+// InsertWorkerToken stores a worker's token. It fails when the worker already
+// has one, or when another worker has the same.
+func (q Q) InsertWorkerToken(w WorkerToken) error {
+	_, err := q.x.Exec(`INSERT INTO worker_tokens (worker_id, token_hash, created_at, created_by) VALUES (?, ?, ?, ?)`,
+		w.WorkerID, w.TokenHash, TS(w.CreatedAt), w.CreatedBy)
+	return err
+}
+
+// HasWorkerToken reports whether a worker has a token.
+func (q Q) HasWorkerToken(workerID string) (bool, error) {
+	var n int
+	err := q.x.QueryRow(`SELECT COUNT(*) FROM worker_tokens WHERE worker_id = ?`, workerID).Scan(&n)
+	return n > 0, err
+}
+
+// WorkerByTokenHash returns the id of the worker holding a token.
+func (q Q) WorkerByTokenHash(hash string) (string, error) {
+	var id string
+	err := q.x.QueryRow(`SELECT worker_id FROM worker_tokens WHERE token_hash = ?`, hash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return id, err
+}
+
+// WorkerTokens returns every stored worker token by worker id.
+func (q Q) WorkerTokens() ([]WorkerToken, error) {
+	rows, err := q.x.Query(`SELECT worker_id, token_hash, created_at, created_by FROM worker_tokens ORDER BY worker_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkerToken
+	for rows.Next() {
+		var w WorkerToken
+		var created string
+		if err := rows.Scan(&w.WorkerID, &w.TokenHash, &created, &w.CreatedBy); err != nil {
+			return nil, err
+		}
+		w.CreatedAt = parseTS(created)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// DeleteWorkerToken removes a worker's token.
+func (q Q) DeleteWorkerToken(workerID string) error {
+	_, err := q.x.Exec(`DELETE FROM worker_tokens WHERE worker_id = ?`, workerID)
+	return err
 }
 
 // ---- events ----

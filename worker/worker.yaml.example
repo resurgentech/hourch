@@ -7,8 +7,8 @@
 # hourchd's worker websocket. The job's HOURCH_URL is derived from it
 # (wss→https, path dropped).
 hourchd_url: wss://hourchd.lab.example/v1/worker/connect   # REQUIRED (no default)
-# Required; must equal the name of this worker's token in hourchd's
-# tokens_file.
+# Required; the worker id this worker's token is for: the name in hourchd's
+# tokens_file, or the id the token was requested for.
 worker_id: node01
 # Must equal powermaster's hostname. Default: os.Hostname().
 hostname: node01.lab.example
@@ -16,7 +16,8 @@ hostname: node01.lab.example
 tags: [kernel]
 # Omit (default []) if the worker cannot run container jobs.
 capabilities: [docker]
-# This worker's token; mode 0600 (the worker refuses a group/other-readable file).
+# This worker's token, from hourchd's tokens_file or made by hourchd; mode 0600
+# (the worker refuses a group/other-readable file). Read only at start.
 token_file: /etc/hourch/worker.token
 # Each job attempt runs in work_dir/<job_id>-<attempt>, removed afterwards.
 work_dir: /opt/hourch/work

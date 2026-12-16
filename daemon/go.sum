@@ -116,8 +116,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/resurgentech/hourch/api v0.3.0 h1:R3exu5C1Uq2tk23OOZX9RbIuItw92GzYxUQ8720px9A=
 github.com/resurgentech/hourch/api v0.3.0/go.mod h1:S4MjG5qD8JEIWvGpxKhMAS1vun+gWM8463JpPKFFFho=
-github.com/resurgentech/hourch/flow v0.1.0 h1:ssoHogcjKMtZWUF6G/3zHHbzJf++cpuSl/iC7TR3lwE=
-github.com/resurgentech/hourch/flow v0.1.0/go.mod h1:7dasgYG/PYq88inI8v061KJEY8rNvoSvT/aNxwjlKM8=
+github.com/resurgentech/hourch/flow v0.2.0 h1:Qq2lmxMccwOAMaH/lDnhfLDQBx6jME+7FVj5pnrdxW4=
+github.com/resurgentech/hourch/flow v0.2.0/go.mod h1:riI1x1iQitAOQn6vwUIj8EQc5iSmAyqTE/YYKWRmRds=
 github.com/resurgentech/hourch/protocol v0.1.0 h1:ekyNDb1v4po0z1NcqIg75y70K6aCF7Xke+dQX3FVoY8=
 github.com/resurgentech/hourch/protocol v0.1.0/go.mod h1:PFHW544Hs/7z0BtnomhibZmraHMBZC/+AbWr26FTqVI=
 github.com/resurgentech/hourch/worker v0.1.0 h1:97ekBbhqRhF7wu/QeoPic9mQyr07uz51PBmXrRLMc+U=

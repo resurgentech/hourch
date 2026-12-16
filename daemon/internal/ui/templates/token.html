@@ -1,0 +1,18 @@
+{{define "content"}}
+<h1>Worker token</h1>
+{{end}}
+
+{{define "after"}}
+<p class="warn">Copy the token now: hourchd keeps only a hash of it and cannot show it again.</p>
+<table class="kv">
+<tr><th>Worker</th><td class="mono">{{.Worker}}</td></tr>
+<tr><th>Token</th><td class="mono">{{.Token}}</td></tr>
+</table>
+<h2>On the worker's machine</h2>
+<ol>
+  <li>Write the token to the worker's <code>token_file</code>, with mode 0600.</li>
+  <li>Set <code>worker_id: "{{.Worker}}"</code> in its <code>worker.yaml</code>.</li>
+  <li>Start the worker, or restart it: it reads the token only at start.</li>
+</ol>
+<p>If the token is lost, request another on the <a href="{{base}}/workers">Workers</a> page with "replace its token" checked.</p>
+{{end}}

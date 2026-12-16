@@ -61,7 +61,7 @@ The design answers the failure modes of a common pattern: a job library in which
 
 5. **Secrets come from the submitter.** The workflow binary reads secret values on the submitting machine (from whatever secret store the operator uses) and sends them with the run. hourchd seals them (AES-256-GCM) into one object per run in its bucket, under a key generated at hourchd startup and held only in memory. A restart therefore loses every stored secret: hourchd deletes the old objects and fails pending jobs that need them. This is a deliberate trade of availability for confidentiality. hourchd deletes a run's object once every job that names a secret has succeeded; a failed or cancelled run keeps it so a retry can reuse it. A job names the secrets it needs; hourchd decrypts only those into the `assign` message. Values never reach SQLite, logs, or the events table, and reach the object store only sealed.
 
-6. **Workers carry one credential: their hourchd identity.** A worker proves its identity with a per-worker token (a random secret per worker id, listed in hourchd's tokens file and kept on the worker in a 0600 file) sent on connect over TLS (`wss://`, typically terminated at a reverse proxy). The worker strips that credential and every `HOURCH_*` variable from the job environment, and passes only an allowlist of its own environment (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR` by default) plus the job's `env`, its secrets and the job variables. Submitters and operators have their own named tokens. mTLS was considered and deferred.
+6. **Workers carry one credential: their hourchd identity.** A worker proves its identity with a per-worker token (a random secret per worker id, kept on the worker in a 0600 file) sent on connect over TLS (`wss://`, typically terminated at a reverse proxy). hourchd knows the token either from its tokens file or, for a token it made itself, from SQLite, which holds only the token's hash. The worker strips that credential and every `HOURCH_*` variable from the job environment, and passes only an allowlist of its own environment (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR` by default) plus the job's `env`, its secrets and the job variables. Submitters and operators have their own named tokens. mTLS was considered and deferred.
 
 7. **Workflows are dependency graphs built in Go.** The `hourchflow` package builds a run: jobs, tags, commands, references to upstream outputs and artifacts, secrets, concurrency keys, containers. Dependencies are inferred from references. Workflow binaries build the graph and submit it; the per-step logic stays in Go as subcommands of the same binary.
 
@@ -110,7 +110,7 @@ TLS is terminated in front of hourchd (a reverse proxy that passes websockets th
 
 ### Data model
 
-The schema as migrated by `daemon/internal/store` (migration 1, then migration 2, which replaced an earlier `run_secrets` table with `secret_objects`). Indexes omitted.
+The schema as migrated by `daemon/internal/store` (migration 1, then migration 2, which replaced an earlier `run_secrets` table with `secret_objects`, then migration 3, which added `worker_tokens`). Indexes omitted.
 
 ```sql
 CREATE TABLE runs (
@@ -212,6 +212,13 @@ CREATE TABLE workers (
   last_seen         TEXT NOT NULL
 );
 
+CREATE TABLE worker_tokens (                 -- workers not named in tokens_file
+  worker_id  TEXT PRIMARY KEY,               -- no foreign key: kept when the pruner deletes the workers row
+  token_hash TEXT NOT NULL UNIQUE,           -- sha256 of the token in hex; the token is not stored
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL                   -- who asked for it
+);
+
 CREATE TABLE events (
   id     INTEGER PRIMARY KEY,
   ts     TEXT NOT NULL,
@@ -237,7 +244,7 @@ pending ──all depends_on succeeded──▶ ready ──assign──▶ leas
 - `concurrency_key`: a `ready` job whose key is held by a `leased` job is not assignable until that job finishes.
 - Assignment is one transaction: the oldest `ready` job whose tags are a subset of the worker's tags, whose image requirement the worker can meet, and whose concurrency key is free. Set `leased`, `lease_owner`, `lease_until`, `attempt++`, `started_at`; then write `assign`. If the write fails, the lease lapses and the reaper requeues. A worker never holds two jobs. A worker that does not `accept` within `accept_timeout` loses the job without using an attempt.
 - Tag match is "worker tags ⊇ job tags" (the same rule powerwarden uses for host tags).
-- **Satisfiability.** `POST /v1/runs` and retry reject with 422 `unsatisfiable` a run containing a job that no worker hourchd has ever seen (connected or not) can run (its tags, plus `docker` for an image), unless the job has no image and an unlocked, non-excluded powerwarden host has tags covering it. The message names, per job, what it needs and what the known workers and hosts offer, e.g. `job "build:hello" needs tags [kernel] + docker; known workers offer [tiny]`. `?validate_only=true` runs every submission check and stores nothing (`hourchflow`'s `Run.Check`, a workflow's dry run). At runtime the reaper fails with `no_worker` a `ready` job that no connected worker (idle or busy) has covered for `dispatch.unschedulable_timeout` (default 30m; `0s` disables), so a busy fleet never trips it.
+- **Satisfiability.** `POST /v1/runs` and retry reject with 422 `unsatisfiable` a run containing a job that no worker hourchd has ever seen (connected or not, unless it was removed) can run (its tags, plus `docker` for an image), unless the job has no image and an unlocked, non-excluded powerwarden host has tags covering it. The message names, per job, what it needs and what the known workers and hosts offer, e.g. `job "build:hello" needs tags [kernel] + docker; known workers offer [tiny]`. `?validate_only=true` runs every submission check and stores nothing (`hourchflow`'s `Run.Check`, a workflow's dry run). At runtime the reaper fails with `no_worker` a `ready` job that no connected worker (idle or busy) has covered for `dispatch.unschedulable_timeout` (default 30m; `0s` disables), so a busy fleet never trips it.
 
 ### Workflows as Go graphs
 
@@ -400,6 +407,8 @@ A job sees: the context unpacked in `work_dir/<job_id>-<attempt>`, its inputs un
 | `GET /v1/jobs/{id}/artifacts`, `GET /v1/jobs/{id}/artifacts/{path}` | List and download |
 | `POST /v1/jobs/{id}/cancel` | Cancel one job |
 | `GET /v1/workers` | Connected and recent workers, current job |
+| `POST /v1/workers/{id}/token` | hourchd makes a token for a worker and returns it once (`201`, worker id and token, `Cache-Control: no-store`). `409 worker_exists` when the worker has one from hourchd; `?replace=true` replaces that one, and is `404` when there is none |
+| `DELETE /v1/workers/{id}` | Remove a worker: its token, its row and its connection (`204`). Also for a listed worker that has no token; `404` when hourchd knows neither |
 | `POST /v1/counters/{name}/next` | Atomic increment; returns the new value. Job token or submitter token |
 | `PUT /v1/builds/{type}/{flavour}/{num}`, `GET /v1/builds?type=&flavour=` | Store and list build records. PUT needs the job token |
 | `GET /v1/events` | SSE for the UI and `Wait`: run, job, worker changes, with `Last-Event-ID` resume |
@@ -407,6 +416,10 @@ A job sees: the context unpacked in `work_dir/<job_id>-<attempt>`, its inputs un
 | `GET /v1/key-request` | Key-request discovery (no authentication): `200 {"request_url": ...}` when `personal_keys.request_url` is set, else `404` |
 
 Every route outside `/v1/worker/` takes a submitter token (`Authorization: Bearer`), except the counter and build routes, which also take the job token, and `GET /v1/healthz` and `GET /v1/key-request`, which take none.
+
+**Adding and removing workers.** The two worker calls need no restart: a new token works at once, and a replaced or removed one is refused at once. Both calls answer `409 worker_in_file` for a worker named in the tokens file, which is changed there only, and `400` for a name that is not a worker id. The token row, the `workers` row and an `events` row (`worker_token_requested`, `worker_token_replaced` or `worker_removed`, with the caller's name) change in one transaction under the engine lock, so two requests at once for one name give one token and one `409`. The worker's connection is closed after the commit.
+
+**Worker events.** `/v1/events` carries a `worker` event, with the worker's row, when a worker connects, disconnects, or takes or ends a job. A removal is a `worker` event with the last row, `connected: false` and `removed: true` (absent otherwise); a client that does not know `removed` sees the worker go offline. A worker that never connected was never listed, so its removal is not announced.
 
 ### Key-request discovery
 
@@ -419,12 +432,12 @@ hourchd can tell a tool that has no token where to ask for one. Keys are issued 
 
 ### Key list
 
-hourchd can also accept the personal keys of a key provider: it pulls a list of SHA-256 hashes of the keys to accept and checks a presented bearer token against it. The key list is optional and off by default; with `personal_keys.url` unset nothing changes. The wire contract (pull, `ETag`/`If-None-Match`, cache, refresh on miss) is the key provider contract at https://github.com/resurgentech/keyclient/blob/main/docs/CONTRACT.md, and its states are in `docs/STATES.md` of the same repository; this section covers only what is specific to hourchd.
+hourchd can also accept the personal keys of a key provider: it pulls a list of SHA-512 hashes of the keys to accept and checks a presented bearer token against it. The key list is optional and off by default; with `personal_keys.url` unset nothing changes. The wire contract (pull, `ETag`/`If-None-Match`, cache, refresh on miss) is the key provider contract at https://github.com/resurgentech/keyclient/blob/main/docs/CONTRACT.md, and its states are in `docs/STATES.md` of the same repository; this section covers only what is specific to hourchd.
 
 - **Settings**, all under `personal_keys`. `url` (default `""`): the list URL; `""` turns the key list off. `token_file` (default `""`): the pull token, optional. `cache_file` (no default): where the last good list is kept; required when `url` is set. `refresh` (default `1m`): the time between pulls, greater than zero. `refresh_on_miss` (default `5s`): the least time between pulls that an unknown key starts; `0s` turns refresh on miss off. Durations are written with a unit (`0s`, `5s`, `1m`); a bare number is refused. `allow_insecure_http` (default `false`): lets `url` be plain `http` to a host that is not loopback (`localhost`, `127.0.0.0/8`, `::1`); it applies only to `url`, never to `request_url`, which is advertised and not fetched.
 - **Validation.** A key counts as set when it is written in the file, whatever its value. A sub-key set while `url` is `""` fails with `personal_keys.<key> is set but personal_keys.url is empty`. A malformed `url` (not absolute `http(s)`, with user info, with a fragment) fails with `personal_keys.url "<redacted url>": want an absolute http(s)://host/... URL (or "" to turn the key list off)`. A missing cache file fails with `personal_keys.cache_file: required when personal_keys.url is set`; a bad duration with `personal_keys.refresh: must be greater than zero` or `personal_keys.refresh_on_miss: must not be negative`. Anything the key client refuses (a plain-http `url` without `allow_insecure_http`, an unreadable `token_file`) fails with `personal_keys: <its error>`, followed for the http rule by `; set personal_keys.allow_insecure_http: true only for a network path you trust`. hourchd reports the first error.
-- **Roles.** Only the role `submitter` is accepted, and it maps to the submitter kind. An entry with another role is skipped. An entry whose name or SHA-256 matches any token of `tokens_file` (workers included) is skipped: the local token keeps its own role. The check is fixed at start. If this daemon ever reloads its tokens while running, it must build a new `Source`.
-- **Bearer order.** (1) `tokens_file`. (2) A token with the `hjt_` prefix is a job token and is only ever looked up as one; it never reaches the list. (3) Otherwise, on a miss and only on a route a submitter may call, the key list (`LookupOrRefresh`, which may start one throttled pull); a hit is a submitter named after the entry. Every other case is `401`. The worker routes (`/v1/worker/...`) and `PUT /v1/builds/...` never consult the list, so a pulled key is never a worker or a job and an unknown token there never starts a pull. An empty bearer is never looked up.
+- **Roles.** Only the role `submitter` is accepted, and it maps to the submitter kind. An entry with another role is skipped. An entry whose name or SHA-512 matches any token of `tokens_file` (workers included) is skipped: the local token keeps its own role. The check is fixed at start. If this daemon ever reloads its tokens while running, it must build a new `Source`.
+- **Bearer order.** (1) `tokens_file`. (2) A token with the `hjt_` prefix is a job token and is only ever looked up as one; it never reaches the list. (3) A token with the `hwt_` prefix is a worker token hourchd made and is only ever looked up as one, by its hash in SQLite (`worker_tokens`); known or not, it never reaches the list. (4) Otherwise, on a miss and only on a route a submitter may call, the key list (`LookupOrRefresh`, which may start one throttled pull); a hit is a submitter named after the entry. Every other case is `401`. The worker routes (`/v1/worker/...`) and `PUT /v1/builds/...` never consult the list, so a pulled key is never a worker or a job and an unknown token there never starts a pull. An empty bearer is never looked up.
 - **Lifecycle.** The source is built after the config and tokens are loaded; a refusal stops the start before any state is opened. It is started, with the server's context, before the listener accepts requests: the cache is loaded first, so a usable cache serves before the first pull, and the daemon starts even when the provider is down. One log line follows, `personal_keys: list origin=<none|cache|provider> entries=<n> age=<duration>`, the age rounded to whole seconds (`0s` when origin is `none`); the key client logs pull failures and recoveries itself.
 - **Health.** `GET /v1/healthz` is unchanged. `GET /v1/stats` gains the optional object `personal_keys` when `url` is set: `origin`, `entries`, `cache_failing`, `age_seconds` and `list_time` (absent when origin is `none`), `last_success` (absent until a good pull) and `last_error` (present while the latest pull failed; printable characters only, at most 200). It holds no key, hash, pull token or URL.
 - **`check-config`** builds the source with the options `serve` uses, without starting it, so it sends nothing, and fails with the messages above. On success it adds ` key_list=on` after ` key_request=on` when `url` is set, and ` key_list_insecure_http=on` when `allow_insecure_http` is true and `url` is plain `http`. It never prints a token or a hash.
@@ -450,17 +463,18 @@ Served at `/ui` (`/` redirects to `/ui/runs`), or at `{ui.path_prefix}/ui` when 
 - **Username.** Taken from the user header, present exactly once, and must match `^[A-Za-z0-9_.@-]{1,64}$` (exported as `ui.ProxyUserRe`). Otherwise the request gets 401.
 - **No other login.** Proxy mode has no basic-auth prompt and no htpasswd; a failed check is a plain 401 with no `WWW-Authenticate` header, and basic-auth credentials are ignored.
 - **Default unchanged.** `ui.auth: htpasswd` is the default.
-- **Caller.** The UI caller is `ui:<user>` in both modes (retry's `submitted_by`, log lines, and the in-process API calls). The secret and username headers are removed before the in-process API call, so the API never sees the shared secret. The `/v1` API knows nothing of proxy headers: a request to `/v1` needs a bearer token as ever.
+- **Caller.** The UI caller is `ui:<user>` in both modes (retry's `submitted_by`, the caller recorded for a worker's token or removal, log lines, and the in-process API calls). The secret and username headers are removed before the in-process API call, so the API never sees the shared secret. The `/v1` API knows nothing of proxy headers: a request to `/v1` needs a bearer token as ever.
 
-Proxy mode is only as safe as the network path: hourchd must be reachable only through the proxy, or the proxy must be the only party that knows the secret. The POST actions (cancel run, retry run, cancel job) also need a same-origin `Origin` or `Referer`.
+Proxy mode is only as safe as the network path: hourchd must be reachable only through the proxy, or the proxy must be the only party that knows the secret. The POST actions (cancel run, retry run, cancel job, request a worker token, remove a worker) also need a same-origin `Origin` or `Referer`.
 
 - **Runs.** List with status, number, workflow, submitter, age, duration, job counts; filter by workflow and status.
 - **Run.** The job graph (SVG, boxes and arrows from dependencies, coloured by status), params, outputs, cancel and retry buttons.
 - **Job.** Live log with follow, attempts, exit code, error, outputs, artifacts with download links, which worker ran it.
-- **Workers.** Connected and recent workers, tags, capabilities, current job, last seen.
+- **Workers.** Connected and recent workers, tags, capabilities, current job, last seen. A form requests a token for a named worker or, with "replace its token" checked, replaces the one it has; each listed worker has a Remove button, except those named in the tokens file, which show that they are managed there. These are the operations of the API (see "Adding and removing workers"), and a refusal is shown as the page's error message.
+- **Worker token.** The answer to that form shows the token once, with what to do with it on the worker. It is the response to the POST itself, sent `no-store`, never a redirect, so the token is in no URL; it stands outside the region that live updates replace.
 - **Header.** Ready count, oldest ready age, leased count, connected workers, runs holding secrets (what a restart would lose), powerwarden state.
 
-No page shows a secret value: views carry secret names only, and logs and outputs are redacted when stored.
+No page shows a run's secret value: views carry secret names only, and logs and outputs are redacted when stored.
 
 ### Powerwarden
 
@@ -478,6 +492,8 @@ powerwarden is a separate service that powers hosts on and off according to dema
 |---|---|
 | Worker process dies mid-job | Socket closes; lease runs out; reaper requeues (`attempt < max_attempts`) or fails with `lease_expired`. The service restart kills the old process group |
 | Worker loses network briefly | Job keeps running; worker reconnects within the lease with `running_job_id`, keeps the lease, and resends log chunks after `welcome.last_log_seq` |
+| Worker removed while it runs a job | Its connection closes and its token is refused, so it cannot report the job. The lease runs out; the reaper requeues or fails the job as for a worker that died |
+| Worker's token replaced while it runs a job | Its connection closes; the job stays `leased`. A worker that comes back with the new token within the lease, with `running_job_id`, re-attaches. `hourch-worker` reads its token file only at start, and a restarted worker has lost its job, so in practice the job is requeued or fails with `lease_expired`: replace a token while the worker is idle |
 | hourchd restarts | Leased rows survive. Workers reconnect and re-attach; leases are extended on reconnect, not reaped by downtime. Live log files survive on disk. Uploads in progress fail and are retried by the worker. **Stored secrets are lost** (volatile key): every `pending`/`ready` job that names a secret fails `secret_unavailable` at startup and its dependents are cancelled; a retry needs the values resent. Check `runs_holding_secrets` before restarting |
 | hourchd down for minutes | Running jobs continue and buffer logs on the worker (bounded by `log_buffer`, then the oldest chunks are dropped with a marker). No new dispatch |
 | Object store down | Context and artifact transfers fail; jobs waiting on them stay `ready` or fail their upload and retry per `max_attempts` |
@@ -493,7 +509,7 @@ Required, with no default: `minio.endpoint` (daemon); `hourchd_url` and `worker_
 # hourchd (abridged; see daemon/config.yaml.example)
 listen: ":8093"
 state_dir: /var/lib/hourchd                  # state.db, live logs
-tokens_file: /etc/hourchd/tokens.yaml        # submitters: {name: token}, workers: {worker id: token}; mode 0600
+tokens_file: /etc/hourchd/tokens.yaml        # submitters: {name: token}, workers: {worker id: token}; mode 0600; hourchd can also make worker tokens itself
 log_level: info
 
 minio:
@@ -537,11 +553,11 @@ personal_keys:
 ```yaml
 # hourch worker (see worker/worker.yaml.example)
 hourchd_url: wss://hourchd.example.com/v1/worker/connect   # REQUIRED (no default)
-worker_id: builder01                         # REQUIRED; the name of this worker's token in hourchd's tokens_file
+worker_id: builder01                         # REQUIRED; the worker id its token is for: the name in hourchd's tokens_file, or the id the token was requested for
 hostname: builder01.example.com              # default os.Hostname(); must match powerwarden's name for the host
 tags: [kernel]
 capabilities: [docker]                       # omit if the worker cannot run container jobs
-token_file: /etc/hourch/worker.token         # mode 0600; the worker refuses a group/other-readable file
+token_file: /etc/hourch/worker.token         # read only at start; mode 0600; the worker refuses a group/other-readable file
 work_dir: /opt/hourch/work
 env_allowlist: [PATH, HOME, LANG, TERM, TMPDIR]
 reconnect: {initial: 500ms, max: 10s}
@@ -573,7 +589,9 @@ hourchd is one binary or container with a state volume; workers are one binary e
 
 ### Running workers
 
-Each worker needs `worker.yaml`, its token file (mode 0600, the same token as its entry under `workers:` in hourchd's tokens file) and a `work_dir`. A worker whose jobs need the host's docker daemon and disk runs the binary directly, for example under systemd with `KillMode=mixed` so `systemctl stop` lets the worker drain its running job (a long `TimeoutStopSec` bounds that). The first SIGTERM drains (no new jobs; the running job finishes and its result is delivered); a second kills the job and exits, and hourchd's lease lapses. Advertise `capabilities: [docker]` only where the worker can run containers.
+Each worker needs `worker.yaml`, its token file (mode 0600) and a `work_dir`. The token is either the worker's entry under `workers:` in hourchd's tokens file, or one that hourchd made on request (`POST /v1/workers/{id}/token`; `hwt_` and 64 hex digits). The worker reads the file only at start: after its token is replaced, write the new one to the file and restart the worker. A worker whose jobs need the host's docker daemon and disk runs the binary directly, for example under systemd with `KillMode=mixed` so `systemctl stop` lets the worker drain its running job (a long `TimeoutStopSec` bounds that). The first SIGTERM drains (no new jobs; the running job finishes and its result is delivered); a second kills the job and exits, and hourchd's lease lapses. Advertise `capabilities: [docker]` only where the worker can run containers.
+
+A worker named in the tokens file is managed there: hourchd reads the file once at start, so a worker is added to it or taken out of it by editing the file and restarting. A token hourchd made is in its database, and stays valid across restarts and after the pruner has deleted a long-absent worker's row. If the two disagree, the file wins: at start, before it serves, hourchd deletes each database entry whose worker id is under `workers:` in the file, or whose token is any token in the file, and logs one warning per entry with the worker id. The start goes on. The entry is deleted and not skipped, so taking the worker out of the file later does not bring its old token back. A submitter with the same name as a worker is not a conflict. `check-config` does not open the database and so does not report these conflicts.
 
 ## Code layout
 
@@ -624,13 +642,18 @@ Considered and rejected: any persisted key makes a copy of the bucket plus the k
 - Workers and submitters hold no object-store credentials. Submitters still need access to wherever the secret values come from.
 - A job can read the worker's filesystem; jobs and workers share a trust domain. Container jobs narrow that only as far as the mounts allow, and a worker container given the docker socket is root-equivalent on its host.
 - `HOURCH_JOB_TOKEN` is minted per assignment, stored only as a hash, accepted only for counter and build routes, and revoked when the job ends. It is not a worker credential.
-- Tokens are compared in constant time against every entry. The UI's write actions (cancel, retry) require UI authentication (basic auth, or a proxy that presents the shared secret) and a same-origin request. In proxy mode the shared secret is compared in constant time against every line of its file, the file must have no group or other permission bits, and the secret never reaches the API or any log. A UI retry reuses the run's stored secrets server side (they never reach the browser); it is refused once they are gone.
+- A worker token is a real permission, wherever hourchd knows it from: its holder can connect a machine that claims any tags, and is then sent the secrets of the jobs it is given.
+- Anyone who may submit runs may request, replace and remove the tokens of workers that the tokens file does not name: submitters of the tokens file, holders of a personal key, and signed-in UI users (with `ui.auth: proxy`, everyone the proxy lets in). Each of them can therefore add a worker that receives other people's secrets. Worker and job tokens may not (`403`). The `events` table and the log name who asked.
+- Revoking a submitter does not revoke the worker tokens it requested: they work until they are replaced or the workers are removed. `created_by` in `worker_tokens` says who asked for each.
+- A worker token made by hourchd is `hwt_` and 32 random bytes in hex. SQLite holds only its SHA-256, with the worker id, when it was made and who asked; it is looked up by that hash. It is accepted only on `/v1/worker/` routes and is `403` elsewhere. The token is in the answer to the request that made it and nowhere else: no other response, log line, event or error holds the token or its hash.
+- The SQLite backups hold those hashes, which do not give the tokens back. Restoring a backup brings back every worker token removed or replaced since it was made: remove or replace those again after a restore.
+- Tokens of the tokens file are compared in constant time against every entry. The UI's write actions (cancel, retry, and requesting, replacing or removing a worker's token) require UI authentication (basic auth, or a proxy that presents the shared secret) and a same-origin request. In proxy mode the shared secret is compared in constant time against every line of its file, the file must have no group or other permission bits, and the secret never reaches the API or any log. A UI retry reuses the run's stored secrets server side (they never reach the browser); it is refused once they are gone.
 - A job that prints its environment prints its secrets; the log shows them as `***` only if they appear verbatim.
 
 ## Observability
 
 - Structured logs: assign, accept, requeue, timeout, cancel, lease lapse, reconnect, transfer start and end, with run, job, worker, attempt.
-- The `events` table is the audit trail and the UI's activity feed.
+- The `events` table is the audit trail and the UI's activity feed. It records who requested, replaced or removed a worker's token.
 - `GET /v1/stats`: ready, leased, connected workers by tag, oldest ready age, dispatch latency p50/p99 over the last hour, `unschedulable_ready`, `runs_holding_secrets`, and, with `personal_keys.url` set, `personal_keys` (origin, entries, age, last success and error).
 - A warning is logged the first time the reaper finds a `ready` job that no connected worker covers.
 

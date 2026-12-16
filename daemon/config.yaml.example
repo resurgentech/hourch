@@ -4,7 +4,8 @@
 # Sizes are bytes, optionally with a unit (KiB, MiB, GiB, TiB).
 listen: ":8093"
 state_dir: /var/lib/hourchd                  # state.db, live logs
-tokens_file: /etc/hourchd/tokens.yaml        # submitters: {name: token}, workers: {worker id: token}; mode 0600
+tokens_file: /etc/hourchd/tokens.yaml        # submitters: {name: token}, workers: {worker id: token}; mode 0600;
+                                             # hourchd can also make worker tokens itself (POST /v1/workers/{id}/token)
 log_level: info                              # debug | info | warn | error
 
 minio:
@@ -76,7 +77,7 @@ personal_keys:                               # optional: keys issued by an exter
                                              # answers 404 and nothing else changes. Absolute http(s) URL with a host,
                                              # no user info, no fragment; served exactly as written; check-config then
                                              # prints "key_request=on". e.g. https://keys.example/v1/services/hourchd/requests
-  url: ""                                    # the key list: a URL that serves the SHA-256 hashes of the personal keys to accept
+  url: ""                                    # the key list: a URL that serves the SHA-512 hashes of the personal keys to accept
                                              # (role submitter only), pulled every `refresh` and when an unknown key is presented.
                                              # "" (default) turns it off: nothing is pulled and nothing changes. Absolute http(s)
                                              # URL with a host, no user info, no fragment. Tokens in tokens_file always win over

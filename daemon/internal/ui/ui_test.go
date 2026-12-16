@@ -49,11 +49,18 @@ func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)
 
 func setup(t *testing.T) *uenv {
 	t.Helper()
+	return setupLog(t, "", quiet())
+}
+
+// setupLog is setup with a path prefix and a log.
+func setupLog(t *testing.T, prefix string, log *slog.Logger) *uenv {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.StateDir = filepath.Join(dir, "state")
 	cfg.TokensFile = filepath.Join(dir, "tokens.yaml")
 	cfg.UI.HtpasswdFile = filepath.Join(dir, "ui.htpasswd")
+	cfg.UI.PathPrefix = prefix
 	cfg.Powerwarden.URL = ""
 	cfg.Events.Heartbeat = config.Duration(50 * time.Millisecond)
 	if err := os.WriteFile(cfg.TokensFile, []byte("submitters:\n  ops: tok-ops\nworkers:\n  w1: tok-w1\n"), 0o600); err != nil {
@@ -66,7 +73,7 @@ func setup(t *testing.T) *uenv {
 	clk := clock.NewFake(time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC))
 	obj := objects.NewMem()
 	obj.Now = clk.Now
-	a, err := app.Build(cfg, app.Deps{Clock: clk, Objects: obj, Log: quiet()})
+	a, err := app.Build(cfg, app.Deps{Clock: clk, Objects: obj, Log: log})
 	if err != nil {
 		t.Fatal(err)
 	}
