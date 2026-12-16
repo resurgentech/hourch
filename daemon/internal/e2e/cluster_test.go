@@ -425,13 +425,15 @@ func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
 	}
 }
 
+// waitShared waits for a job to write the file and returns what it holds. The
+// file exists a moment before its content does, so an empty one is not ready.
 func (c *cluster) waitShared(name string) string {
 	c.t.Helper()
 	var s string
 	waitFor(c.t, name, 30*time.Second, func() bool {
 		b, err := os.ReadFile(filepath.Join(c.shared, name))
 		s = string(b)
-		return err == nil
+		return err == nil && s != ""
 	})
 	return s
 }

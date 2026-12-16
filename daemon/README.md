@@ -210,12 +210,64 @@ With `powerwarden.url` set, hourchd is powerwarden's demand source
   The first tick that finds a job uncovered logs a warning;
   `/v1/stats.unschedulable_ready` counts such jobs now.
 
+## Adding a worker
+
+A worker needs a token that hourchd knows. Each step can be done by a person in
+the web UI or, by a person, script or agent, from a command line. No step
+restarts hourchd.
+
+Before using the command line, set `HOURCHD_URL` (hourchd's base URL, e.g.
+`https://hourchd.example.com`) and have a submitter key in `HOURCHD_TOKEN` or
+`~/.config/hourchd/token`.
+
+1. **Request a token.** Pick a worker id, here `vm1`.
+   - UI: on the Workers page, enter the name under "Request a worker token" and
+     copy the token from the next page. It is shown once.
+   - Command line: `hourchd worker-token request --out vm1.token vm1`. The token
+     is saved in `vm1.token` and not printed.
+2. **Set up the worker's machine.** Put the token in the worker's `token_file`
+   (default `/etc/hourch/worker.token`), mode 0600 and readable by the user the
+   worker runs as. In `/etc/hourch/worker.yaml` set `worker_id: vm1`, the same id
+   as in step 1, and `hourchd_url`, e.g.
+   `wss://hourchd.example.com/v1/worker/connect`. Set `tags` for the jobs it
+   should take. The rest is in the [worker README](../worker/README.md).
+3. **Start the worker**: `hourch-worker --config /etc/hourch/worker.yaml`, or its
+   service.
+4. **Check that it connected.**
+   - UI: it is on the Workers page as "connected".
+   - Command line: `hourchd workers` lists it as `connected`. A script or agent
+     can read `hourchd workers --json` and wait for the entry with its `id` and
+     `"connected": true`.
+
+   A worker is listed only once it has connected. If it does not appear, look at
+   the worker's own log: a 401 means a wrong or replaced token.
+
+Later:
+
+- **Replace a token** that is lost or may have leaked: check "replace its token"
+  in the UI form, or add `--replace` to the command. The old token stops working
+  at once. Put the new one in the worker's `token_file` and restart the worker.
+  If you can, do this while the worker is idle: a job it is running is usually
+  lost.
+- **Remove a worker**: the Remove button on the Workers page, or
+  `hourchd worker-token remove vm1`. A worker that never connected is not on the
+  page, so remove it from the command line.
+
+Workers can also be named in `tokens_file` (see [Configuration](#configuration)),
+which suits a fixed set managed by deployment tooling. Adding or changing one
+there needs a restart of hourchd, which loses stored run secrets, and the UI and
+the commands refuse to change it.
+
+A token is a real permission: whoever holds it can connect a worker that claims
+any tags and is sent the secrets of the jobs it is given.
+
 ## Worker tokens from a command line
 
 ```sh
 hourchd worker-token request --out vm1.token vm1             # a token for a new worker
 hourchd worker-token request --replace --out vm1.token vm1   # a new token; the old one stops working
 hourchd worker-token remove vm1                              # remove the worker
+hourchd workers                                              # list connected and recently seen workers
 ```
 
 These are clients of the API: they need no `config.yaml` and run on any
@@ -231,6 +283,7 @@ machine. The URL and submitter key are found as for workflow programs
 - A failed request leaves no new file and an old one as it was. If the token
   was made but could not be saved, or the answer was lost, request another with
   `--replace`.
+- `hourchd workers` prints a table; `--json` prints what `GET /v1/workers` answers.
 - Exit status: 0 done, 1 refused or failed (hourchd's message is printed), 2
   wrong usage.
 

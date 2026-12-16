@@ -210,3 +210,14 @@ are appended, never edited in; a hook refuses rewrites.
 - Gate: the `.orch.json` gate green on the whole tranche.
 - Commits: "WK: a worker token can be requested from hourchd".
 - Report: docs/reports/2026-12-16-WK5-worker-token-command.md
+
+## 2026-12-16 — XO Worker tokens: `hourchd workers`, a guide, an e2e test race
+
+- `hourchd workers [--json]` lists connected and recently seen workers (`GET /v1/workers`), so that a script or agent can
+  check that its worker connected. URL and key are found as for `worker-token`.
+- `daemon/README.md` has "Adding a worker": request, set up, start, check, replace and remove, by UI and by command
+  line. The worker README links to it.
+- The e2e helper `waitShared` could read a job's file before its content was written; "cancel a running job" then sent an
+  empty job id and got a 404. It now waits for content.
+- Tests: three added for `hourchd workers`, red then green. None for the helper.
+- Commits: "hourchd workers, a guide to adding a worker, and an e2e test race".

@@ -17,7 +17,7 @@ error. `hourchd_url` (hourchd's worker websocket, e.g.
 required. `worker_id` is required and must be the worker id this worker's token is
 for. The token is either the entry of that name under `workers:` in hourchd's
 `tokens_file`, or one that hourchd made on request
-(`POST /v1/workers/{id}/token`). The token file must be mode 0600 (no group or
+(see [Adding a worker](../daemon/README.md#adding-a-worker)). The token file must be mode 0600 (no group or
 other bits) or the worker refuses to start. Only advertise
 `capabilities: [docker]` on hosts that can run containers.
 
