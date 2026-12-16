@@ -99,6 +99,13 @@ func runHelper(ops []string) int {
 				fmt.Fprintln(os.Stderr, err)
 				return 2
 			}
+		case "bigfile": // PATH=BYTES
+			p, size, _ := strings.Cut(arg, "=")
+			n, _ := strconv.Atoi(size)
+			if err := os.WriteFile(p, bytes.Repeat([]byte("0123456789abcdef"), n/16), 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
 		case "waitfile":
 			for {
 				if _, err := os.Stat(arg); err == nil {

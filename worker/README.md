@@ -21,12 +21,21 @@ for. The token is either the entry of that name under `workers:` in hourchd's
 other bits) or the worker refuses to start. Only advertise
 `capabilities: [docker]` on hosts that can run containers.
 
-The worker reads its token file only at start. When its token is replaced,
-hourchd closes the connection and refuses the old token: write the new token to
-the file and restart the worker. Replace it while the worker is idle. A worker
-that was running a job can no longer report it, so the first signal does not
-stop it (see [Stopping](#stopping)); hourchd requeues or fails the job when the
-lease runs out.
+When its token is replaced, hourchd closes the connection and refuses the old
+token (401). The worker then reads the token file again, about once a second,
+and goes on with the new token; it needs no restart. Transfers do the same: a
+context, input or artifact that is refused waits for the new token. A worker
+that is running a job keeps it only if the new token is in the file before the
+job's lease runs out: 45 s by default (hourchd's `dispatch.lease`), counted from
+the worker's last message, which can be one heartbeat (10 s) before the
+connection closed. Leave it a few seconds to reconnect. After that hourchd
+requeues or fails the job, and the worker drops it when it is back.
+
+If the file is then missing, empty, readable by group or others, or does not
+hold a single token, the worker logs why, keeps the token it has and looks
+again. Only a 401 makes it read the file. A token that hourchd knows but that is
+not this worker's (another worker's, or a submitter's from `tokens_file`) gets
+another answer: correct the file and restart the worker.
 
 ## What a job sees
 

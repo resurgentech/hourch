@@ -21,7 +21,8 @@ import (
 // worker token.
 type dataClient struct {
 	base     string // https://host
-	token    string
+	tokens   *tokenSource
+	lease    func() time.Duration // the longest wait for a new token
 	hc       *http.Client
 	attempts int
 	backoff  func(attempt int) time.Duration
@@ -54,31 +55,44 @@ func retryable(err error) bool {
 	return !errors.As(err, &fe)
 }
 
+// unauthorized: hourchd refused the worker token (401).
+func unauthorized(err error) bool {
+	var he *httpError
+	return errors.As(err, &he) && he.status == http.StatusUnauthorized
+}
+
 // finalError wraps an error that must not be retried.
 type finalError struct{ err error }
 
 func (e finalError) Error() string { return e.err.Error() }
 func (e finalError) Unwrap() error { return e.err }
 
-// retry runs op up to c.attempts times with backoff on retryable errors.
-func (c *dataClient) retry(ctx context.Context, op func() error) error {
-	var err error
-	for i := 0; i < c.attempts; i++ {
-		if i > 0 {
-			t := time.NewTimer(c.backoff(i))
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return errors.Join(err, context.Cause(ctx))
-			case <-t.C:
+// retry runs op, which sends token, up to c.attempts times with backoff on
+// retryable errors. A 401 does not count as an attempt: op runs again when
+// there is a token newer than the refused one. The wait for it is at most the
+// lease, because after that the job is no longer this worker's.
+func (c *dataClient) retry(ctx context.Context, op func(token string) error) error {
+	for i := 1; ; {
+		token, number := c.tokens.current()
+		err := op(token)
+		if unauthorized(err) {
+			if c.tokens.await(ctx, number, c.lease()) {
+				continue
 			}
+			return errors.Join(err, context.Cause(ctx))
 		}
-		err = op()
-		if !retryable(err) {
+		if !retryable(err) || i >= c.attempts {
 			return err
 		}
+		t := time.NewTimer(c.backoff(i))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return errors.Join(err, context.Cause(ctx))
+		case <-t.C:
+		}
+		i++
 	}
-	return err
 }
 
 // escape percent-encodes a relative artifact path as one URL segment
@@ -89,8 +103,8 @@ func (c *dataClient) url(jobID string, parts ...string) string {
 	return c.base + "/v1/worker/jobs/" + url.PathEscape(jobID) + "/" + strings.Join(parts, "/")
 }
 
-func (c *dataClient) do(req *http.Request) (*http.Response, error) {
-	req.Header.Set("Authorization", "Bearer "+c.token)
+func (c *dataClient) do(req *http.Request, token string) (*http.Response, error) {
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -103,12 +117,12 @@ func (c *dataClient) do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func (c *dataClient) get(ctx context.Context, u string) (*http.Response, error) {
+func (c *dataClient) get(ctx context.Context, u, token string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, finalError{err}
 	}
-	return c.do(req)
+	return c.do(req, token)
 }
 
 // hashCheck verifies a streamed body against the X-Sha256 header when the
@@ -124,11 +138,11 @@ func hashCheck(resp *http.Response, got string) error {
 // fetchContext streams the run's context (.tar.zst) into dir. A run
 // without a context (404) leaves dir empty.
 func (c *dataClient) fetchContext(ctx context.Context, jobID, dir string) error {
-	return c.retry(ctx, func() error {
+	return c.retry(ctx, func(token string) error {
 		if err := emptyDir(dir); err != nil {
 			return finalError{err}
 		}
-		resp, err := c.get(ctx, c.url(jobID, "context"))
+		resp, err := c.get(ctx, c.url(jobID, "context"), token)
 		var he *httpError
 		if errors.As(err, &he) && he.status == http.StatusNotFound {
 			return nil
@@ -160,13 +174,13 @@ func (c *dataClient) fetchContext(ctx context.Context, jobID, dir string) error 
 func (c *dataClient) fetchInput(ctx context.Context, jobID, upstream, p, workRoot, dest string) error {
 	u := c.url(jobID, "inputs", url.PathEscape(upstream), escape(p))
 	isDir := strings.HasSuffix(p, "/")
-	return c.retry(ctx, func() error {
+	return c.retry(ctx, func(token string) error {
 		root, err := os.OpenRoot(workRoot)
 		if err != nil {
 			return finalError{err}
 		}
 		defer root.Close()
-		resp, err := c.get(ctx, u)
+		resp, err := c.get(ctx, u, token)
 		if err != nil {
 			return err
 		}
@@ -195,7 +209,7 @@ func (c *dataClient) putArtifact(ctx context.Context, jobID, name, local string)
 		return err
 	}
 	u := c.url(jobID, "artifacts", escape(name))
-	return c.retry(ctx, func() error {
+	return c.retry(ctx, func(token string) error {
 		f, err := os.Open(local)
 		if err != nil {
 			return finalError{err}
@@ -208,7 +222,12 @@ func (c *dataClient) putArtifact(ctx context.Context, jobID, name, local string)
 		req.ContentLength = size
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("X-Sha256", sum)
-		resp, err := c.do(req)
+		if size > 0 {
+			// hourchd answers a refusal without reading the body; waiting
+			// for its go-ahead keeps that answer from being lost in a reset.
+			req.Header.Set("Expect", "100-continue")
+		}
+		resp, err := c.do(req, token)
 		if err != nil {
 			return err
 		}

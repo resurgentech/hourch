@@ -246,9 +246,10 @@ Later:
 
 - **Replace a token** that is lost or may have leaked: check "replace its token"
   in the UI form, or add `--replace` to the command. The old token stops working
-  at once. Put the new one in the worker's `token_file` and restart the worker.
-  If you can, do this while the worker is idle: a job it is running is usually
-  lost.
+  at once. Put the new one in the worker's `token_file`; the worker finds it
+  there within seconds and needs no restart. If the worker is running a job, do
+  this before the job's lease runs out, 45 s by default (`dispatch.lease`): later
+  than that, the job is requeued or fails.
 - **Remove a worker**: the Remove button on the Workers page, or
   `hourchd worker-token remove vm1`. A worker that never connected is not on the
   page, so remove it from the command line.

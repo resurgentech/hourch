@@ -12,7 +12,8 @@
 <ol>
   <li>Write the token to the worker's <code>token_file</code>, with mode 0600.</li>
   <li>Set <code>worker_id: "{{.Worker}}"</code> in its <code>worker.yaml</code>.</li>
-  <li>Start the worker, or restart it: it reads the token only at start.</li>
+  <li>Start the worker. If this token replaces another, a running worker finds it in the file and needs no restart.</li>
 </ol>
+<p>A worker that is running a job keeps it only if the new token is in the file before the job's lease runs out (45 seconds by default).</p>
 <p>If the token is lost, request another on the <a href="{{base}}/workers">Workers</a> page with "replace its token" checked.</p>
 {{end}}

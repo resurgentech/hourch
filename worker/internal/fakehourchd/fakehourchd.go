@@ -30,10 +30,12 @@ type Received struct {
 
 // Server is the fake hourchd.
 type Server struct {
-	HTTP  *httptest.Server
-	Token string
+	HTTP *httptest.Server
 
 	mu      sync.Mutex
+	token   string
+	hook    func(r *http.Request)
+	refused []Refused
 	changed chan struct{}
 	msgs    []Received
 	nconn   int
@@ -48,6 +50,37 @@ type Server struct {
 	artifacts      map[string][]byte
 	artifactSHA    map[string]string
 	artifactPuts   int
+}
+
+// Refused is one request answered 401.
+type Refused struct {
+	Path  string
+	Token string
+	// Body is how much of a large upload arrived before the answer.
+	Body int
+}
+
+// SetToken changes the token the server accepts. Open connections stay; use
+// DropConn to close them, as hourchd does when it replaces a token.
+func (s *Server) SetToken(token string) {
+	s.mu.Lock()
+	s.token = token
+	s.mu.Unlock()
+}
+
+// SetHook sets a func that is called with every request before its token is
+// checked.
+func (s *Server) SetHook(f func(r *http.Request)) {
+	s.mu.Lock()
+	s.hook = f
+	s.mu.Unlock()
+}
+
+// Refused returns the requests answered 401 so far.
+func (s *Server) Refused() []Refused {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Refused(nil), s.refused...)
 }
 
 // SetWelcome sets the welcome builder (default: heartbeat 10, lease 45).
@@ -96,7 +129,7 @@ func (s *Server) ArtifactSHA(jobID, path string) string {
 // New starts a fake hourchd that accepts token.
 func New(token string) *Server {
 	s := &Server{
-		Token:       token,
+		token:       token,
 		changed:     make(chan struct{}),
 		contexts:    map[string][]byte{},
 		inputs:      map[string][]byte{},
@@ -132,12 +165,47 @@ func (s *Server) SetReject(on bool) {
 
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+s.Token {
+		s.mu.Lock()
+		hook := s.hook
+		s.mu.Unlock()
+		if hook != nil {
+			hook(r)
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		s.mu.Lock()
+		ok := got == s.token
+		s.mu.Unlock()
+		if !ok {
+			ref := Refused{Path: r.URL.Path, Token: got}
+			if r.ContentLength > 256<<10 {
+				ref.Body = refuseUnread(w)
+			}
+			s.mu.Lock()
+			s.refused = append(s.refused, ref)
+			s.mu.Unlock()
+			if r.ContentLength > 256<<10 {
+				return
+			}
 			http.Error(w, `{"code":"unauthorized","message":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// refuseUnread answers 401 to a large upload without reading its body and
+// closes the connection, so a client still sending gets a reset. It returns
+// the body bytes that arrived within 50 ms.
+func refuseUnread(w http.ResponseWriter) int {
+	c, rw, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return 0
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	n, _ := io.ReadFull(rw, make([]byte, 4096))
+	io.WriteString(c, "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	return n
 }
 
 func (s *Server) record(conn int, m hourchdprotocol.Message) {

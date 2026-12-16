@@ -107,7 +107,7 @@ func (o *Options) defaults() {
 // Worker is one hourch worker: one websocket, at most one job.
 type Worker struct {
 	cfg       Config
-	token     string
+	tokens    *tokenSource
 	opts      Options
 	log       *slog.Logger
 	httpBase  string
@@ -119,10 +119,12 @@ type Worker struct {
 	mu       sync.Mutex
 	cur      *jobRun
 	draining bool
+	lease    time.Duration // from the last welcome
 	jobs     sync.WaitGroup
 }
 
-// New returns a worker. token is the worker token (ReadTokenFile).
+// New returns a worker. token is the worker token (ReadTokenFile). When
+// hourchd refuses it, Run reads cfg.TokenFile again for a new one.
 func New(cfg Config, token string, opts Options) (*Worker, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -137,13 +139,13 @@ func New(cfg Config, token string, opts Options) (*Worker, error) {
 	}
 	w := &Worker{
 		cfg:      cfg,
-		token:    token,
+		tokens:   newTokenSource(cfg.TokenFile, token, opts.Logger),
 		opts:     opts,
 		log:      opts.Logger,
 		httpBase: base,
 		wake:     make(chan struct{}, 1),
 	}
-	w.data = &dataClient{base: base, token: token, hc: opts.HTTPClient, attempts: opts.TransferAttempts, backoff: w.backoff}
+	w.data = &dataClient{base: base, tokens: w.tokens, lease: w.leaseTime, hc: opts.HTTPClient, attempts: opts.TransferAttempts, backoff: w.backoff}
 	if cfg.HasDocker() {
 		docker := opts.Docker
 		if !strings.Contains(docker, "/") {
@@ -180,6 +182,14 @@ func (w *Worker) backoff(n int) time.Duration {
 		d = w.cfg.Reconnect.Max.D()
 	}
 	return d/2 + time.Duration(w.opts.Jitter()*float64(d/2))
+}
+
+// leaseTime is how long hourchd keeps a job of a worker it does not hear
+// from.
+func (w *Worker) leaseTime() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lease
 }
 
 // poke wakes the sender (and Run while it waits to reconnect).
@@ -271,38 +281,70 @@ func (w *Worker) Run(ctx context.Context) error {
 		fails++
 		d := w.backoff(fails)
 		w.log.Warn("disconnected from hourchd", "err", err, "retry_in", d)
+		// After a 401 a new token ends the wait: a running job is lost
+		// when the lease runs out before the worker is back.
+		var ref refusedError
+		refused := errors.As(err, &ref)
+		if refused && w.tokens.newer(ref.token) {
+			fails = 0
+			continue
+		}
 		t := time.NewTimer(d)
+		look := time.NewTicker(w.tokens.look)
 	wait:
 		for {
 			select {
 			case <-ctx.Done():
 				t.Stop()
+				look.Stop()
 				return nil
 			case <-t.C:
 				break wait
+			case <-look.C:
+				if refused && w.tokens.newer(ref.token) {
+					fails = 0
+					break wait
+				}
 			case <-w.wake:
 				if w.drainedIdle() {
 					t.Stop()
+					look.Stop()
 					return nil
 				}
 			}
 		}
+		t.Stop()
+		look.Stop()
 	}
 }
 
 // errDrained ends a session when a draining worker is idle.
 var errDrained = errors.New("drained")
 
+// refusedError is a connect that hourchd answered 401. token is the number of
+// the token it refused (tokenSource).
+type refusedError struct {
+	token int
+	err   error
+}
+
+func (e refusedError) Error() string { return "hourchd refused the worker token: " + e.err.Error() }
+func (e refusedError) Unwrap() error { return e.err }
+
 // session runs one websocket connection. welcomed reports that hourchd
 // accepted the hello.
 func (w *Worker) session(ctx context.Context) (welcomed bool, err error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, w.opts.WelcomeTimeout)
 	defer cancelDial()
-	conn, _, err := websocket.Dial(dialCtx, w.cfg.HourchdURL, &websocket.DialOptions{
+	token, number := w.tokens.current()
+	conn, resp, err := websocket.Dial(dialCtx, w.cfg.HourchdURL, &websocket.DialOptions{
 		HTTPClient: w.opts.HTTPClient,
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + w.token}},
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
 	})
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			err = refusedError{token: number, err: err}
+		}
 		return false, fmt.Errorf("dial: %w", err)
 	}
 	defer conn.CloseNow()
@@ -356,6 +398,7 @@ func (w *Worker) session(ctx context.Context) (welcomed bool, err error) {
 		return false, fmt.Errorf("waiting for welcome: got %s", m.MessageType())
 	}
 	w.mu.Lock()
+	w.lease = time.Duration(welcome.LeaseSeconds) * time.Second
 	if reported != nil && w.cur == reported {
 		if welcome.Abandon == reported.id {
 			reported.abandoned = true

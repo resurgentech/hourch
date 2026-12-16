@@ -248,3 +248,13 @@ are appended, never edited in; a hook refuses rewrites.
 
 - "Both give up after a minute" means both kinds of failure in `StreamLog`. `Wait` goes on polling until the caller's
   context ends.
+
+## 2026-12-16 — WR1 A worker that hourchd refuses reads its token file again
+
+- After a 401 the worker looks at its `token_file` about once a second and reconnects with the new token; no restart. A
+  transfer that gets a 401 waits for the new token, at most the lease, instead of failing the job.
+- A busy worker keeps its job if the new token is in the file before the lease runs out (45 s by default).
+- A missing, empty, readable-by-others or malformed file is logged and the old token kept. Checks at start are unchanged.
+- Artifact uploads send `Expect: 100-continue`, so a refusal is not lost in a connection reset.
+- Gate: the `.orch.json` gate green.
+- Commits: "WR: a worker picks up a new token without a restart". Report: docs/reports/2026-12-16-WR1-worker-rereads-token.md

@@ -52,8 +52,7 @@ func TestNoDockerCapabilityUnlessConfigured(t *testing.T) {
 
 func TestBadTokenIsRejected(t *testing.T) {
 	h := newHarness(t)
-	h.w.token = "wrong"
-	h.w.data.token = "wrong"
+	h.srv.SetToken("another-token")
 	h.startNoWait()
 	time.Sleep(50 * time.Millisecond) // several reconnect attempts
 	if n := h.srv.Conns(); n != 0 {

@@ -126,7 +126,7 @@ func parseOutputs(p string) ([]hourchdprotocol.Output, error) {
 // buildEnv is the job's environment (Key Decision 6, assumption 16):
 // allowlisted worker variables (process jobs only), then the job's env,
 // then secrets, then the HOURCH_* variables. Inherited HOURCH_* variables
-// and anything equal to the worker token never pass.
+// and anything equal to a worker token, current or earlier, never pass.
 func (w *Worker) buildEnv(a *hourchdprotocol.Assign, container bool, outputsPath string) map[string]string {
 	env := map[string]string{}
 	if !container {
@@ -139,7 +139,7 @@ func (w *Worker) buildEnv(a *hourchdprotocol.Assign, container bool, outputsPath
 		}
 		for _, k := range w.cfg.EnvAllowlist {
 			v, ok := inherited[k]
-			if !ok || strings.HasPrefix(k, "HOURCH_") || v == w.token {
+			if !ok || strings.HasPrefix(k, "HOURCH_") || w.tokens.has(v) {
 				continue
 			}
 			env[k] = v

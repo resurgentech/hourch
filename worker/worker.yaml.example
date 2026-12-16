@@ -17,7 +17,8 @@ tags: [kernel]
 # Omit (default []) if the worker cannot run container jobs.
 capabilities: [docker]
 # This worker's token, from hourchd's tokens_file or made by hourchd; mode 0600
-# (the worker refuses a group/other-readable file). Read only at start.
+# (the worker refuses a group/other-readable file). Read at start, and again
+# when hourchd refuses the token, so a new token needs no restart.
 token_file: /etc/hourch/worker.token
 # Each job attempt runs in work_dir/<job_id>-<attempt>, removed afterwards.
 work_dir: /opt/hourch/work
