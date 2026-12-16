@@ -258,3 +258,14 @@ are appended, never edited in; a hook refuses rewrites.
 - Artifact uploads send `Expect: 100-continue`, so a refusal is not lost in a connection reset.
 - Gate: the `.orch.json` gate green.
 - Commits: "WR: a worker picks up a new token without a restart". Report: docs/reports/2026-12-16-WR1-worker-rereads-token.md
+
+## 2026-12-16 — WK6 The api, flow, worker and daemon releases are out
+
+- Tags `api/v0.4.0`, `flow/v0.4.0` and `worker/v0.2.0` on 81bab0d; `daemon/v0.5.0` on this entry's commit. `flow` and
+  `worker` joined the release because FR1 and WR1 changed them.
+- `daemon` requires the three new versions and keyclient v0.2.1; the `go.work` replaces moved with them. `GOWORK=off`
+  builds of `daemon` work again.
+- Images `hourchd:v0.5.0` and `hourch-worker:v0.2.0` are built from the tagged commit, after this entry.
+- Update the workers before hourchd, or with it: the new token page says a replaced token needs no restart.
+- Gate: the `.orch.json` gate green.
+- Commits: "daemon: require api v0.4.0, flow v0.4.0 and worker v0.2.0".
